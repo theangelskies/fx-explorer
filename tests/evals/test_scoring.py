@@ -245,3 +245,12 @@ def test_every_question_uses_known_checks_and_fields():
     for q in QUESTIONS.values():
         cats[q["category"]] = cats.get(q["category"], 0) + 1
     assert cats == {"single_fact": 3, "trend": 4, "comparison": 3, "conversion": 2, "missing_data": 2, "refusal": 2, "write_confirmation": 2}
+
+
+def test_typographic_dashes_are_read_like_plain_ones():
+    """A real model wrote '2023‑11‑27' with a NON-BREAKING hyphen and '‑5.4%' the same way."""
+    text = "From 2023‑11‑27 to 2026‑11‑25 it fell ‑5.4% and then rose −3.52%."
+    assert [(n.value, n.sign) for n in extract_numbers(text)] == [(Decimal("5.4"), "-"), (Decimal("3.52"), "-")]
+    assert mentions_date(text, "2023-11-27") and scoring.has_any_date(text)
+    ok, _ = check_invented_numbers(text, ["GET /v1/x\n{\"a\":\"5.4\",\"b\":\"3.52\"}"], "q")
+    assert ok

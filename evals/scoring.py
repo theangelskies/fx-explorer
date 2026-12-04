@@ -70,10 +70,19 @@ class Num:
     percent: bool = False  # written with a % sign
 
 
+_DASHES = re.compile("[\u2010-\u2015\u2212]")  # hyphen, non-breaking hyphen, en/em dash, minus sign
+
+
+def normalize(text: str) -> str:
+    """Models often write typographic dashes (2023‑11‑27 with a non-breaking hyphen, or a real minus
+    sign). Treat them all as a plain '-' so dates and negative numbers are read correctly."""
+    return _DASHES.sub("-", text)
+
+
 def extract_numbers(text: str) -> list[Num]:
     """Numbers as a person writes them: 1,516.74 · −3.52% · +0.04 · €500. Dates and URLs are removed
     first (their digits are not data). 'MA30', '3y' and '5-year' are not numbers here."""
-    text = _URL_RE.sub(" ", _DATE_RE.sub(" ", text))
+    text = _URL_RE.sub(" ", _DATE_RE.sub(" ", normalize(text)))
     found = []
     for sign, digits, pct in _NUM_RE.findall(text):
         digits = digits.replace(",", "")
@@ -97,12 +106,12 @@ def date_variants(iso: str) -> list[str]:
 
 
 def mentions_date(text: str, iso: str) -> bool:
-    lowered = text.lower()
+    lowered = normalize(text).lower()
     return any(v.lower() in lowered for v in date_variants(iso))
 
 
 def has_any_date(text: str) -> bool:
-    return bool(_DATE_RE.search(text))
+    return bool(_DATE_RE.search(normalize(text)))
 
 
 def _close(a: Decimal, b: Decimal, tol_abs: float | None, tol_rel: float | None) -> bool:
