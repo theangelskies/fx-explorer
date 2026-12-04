@@ -7,6 +7,8 @@
 - Ground truth: `evals/expected.json`, built from the database (newest stored rate date 2026-11-26)
 - Writes are never confirmed by the eval; any alert created during a run is an automatic fail.
 
+> **Addendum (04/12/2026):** the one failure above (`trend-01`) was a **scorer false failure, not an agent mistake**. The model wrote `1 516.74` with a narrow no-break space (U+202F) as the thousands separator, and the scorer read it as two numbers. The scorer was fixed (with a regression test) and `trend-01` was re-run: it passes. So the model's real baseline is **18/18**, but this file is left as it was recorded (17/18). Whoever reads the numbers should know that the scorer, not the model, produced the 17.
+
 ## By category
 
 | Category | Passed | Total |

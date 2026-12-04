@@ -173,3 +173,30 @@ def test_cli_without_an_openrouter_key_fails_cleanly(monkeypatch, capsys):
     monkeypatch.setattr(cli, "get_settings", lambda: s)
     assert cli.run(argparse.Namespace(command="ask", question="q", verbose=False, dev=False)) == 2
     assert "OPENROUTER_API_KEY is not set" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ the daily request counter
+
+
+def test_every_http_request_is_counted_including_retries(router):
+    router.post("/chat/completions").mock(side_effect=[httpx.Response(503, text="x"), httpx.Response(200, json=completion({"content": "ok"}))])
+    counted = []
+    m = OpenRouterModel("vendor/model:free", SECRET, base_url=BASE, sleep=lambda s: None, on_request=lambda: counted.append(1))
+    m.complete("s", [], [])
+    assert len(counted) == 2
+
+
+def test_the_counter_file(tmp_path):
+    from fx_explorer.agent.usage import record_request, remaining_today, requests_today
+
+    path = tmp_path / "usage.json"
+    assert requests_today(path, "2026-12-04") == 0
+    for _ in range(3):
+        record_request(path, "2026-12-04")
+    record_request(path, "2026-12-05")
+    assert requests_today(path, "2026-12-04") == 3 and requests_today(path, "2026-12-05") == 1
+    assert remaining_today(50, path, "2026-12-04") == 47 and remaining_today(2, path, "2026-12-04") == 0
+    path.write_text("not json")                      # a broken file never breaks a model call
+    assert requests_today(path, "2026-12-04") == 0
+    record_request(path, "2026-12-04")
+    assert requests_today(path, "2026-12-04") == 1

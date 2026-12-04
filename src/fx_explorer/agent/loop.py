@@ -145,7 +145,7 @@ class Agent:
                 reply = self._model.complete(system, messages, self._tool_menu)
             except ModelError as exc:
                 logger.error("Model call failed: %s", exc)
-                return finish(f"Sorry, I couldn't get an answer: {exc} Nothing was changed.", "error")
+                return finish(f"Sorry, I couldn't get an answer: {exc} Nothing was changed.", "error", str(exc))
             usage.add(reply.usage)
 
             # 2. Remember what the model said, exactly as it said it.

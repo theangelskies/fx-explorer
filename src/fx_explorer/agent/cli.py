@@ -167,27 +167,37 @@ class _Session:
             f"{alert['threshold']}, id {alert['id']}"
         )
 
-    # -- printing
+    # -- printing (shared with the steward CLI)
     def _print_steps(self, result: AgentResult) -> None:
-        for s in result.steps:
-            self.out(f"\n── step {s.step}  ({s.input_tokens} in / {s.output_tokens} out tokens, {s.model_duration_ms} ms)")
-            if s.model_text:
-                self.out(f"   model: {s.model_text}")
-            for c in s.tool_calls:
-                self.out(f"   tool:    {c.tool}({json.dumps(c.input)})")
-                self.out(f"   request: {c.request or '(no HTTP request)'}  -> {c.status}{' ERROR' if c.is_error else ''}")
-                self.out(f"   result:  {c.result_summary}")
+        print_steps(self.out, result)
 
     def _print_result(self, result: AgentResult) -> None:
-        self.out(f"\n{result.answer}")
-        if result.sources:
-            self.out("\nsources:")
-            for s in result.sources:
-                self.out(f"  {s}")
-        u = result.usage
-        cost = "n/a" if result.cost_usd is None else f"${result.cost_usd:.4f}"
-        self.out(
-            f"\n[{result.status}] {len(result.steps)} steps, {u.input_tokens} in / {u.output_tokens} out tokens"
-            f" (cached read {u.cache_read_tokens}, write {u.cache_write_tokens}), "
-            f"est. cost {cost}, {result.duration_ms / 1000:.1f}s"
-        )
+        print_result(self.out, result)
+
+
+def print_steps(out: Callable[..., None], result: AgentResult) -> None:
+    """Every step: what the model said, each tool, its request, status and a short result."""
+    for s in result.steps:
+        out(f"\n── step {s.step}  ({s.input_tokens} in / {s.output_tokens} out tokens, {s.model_duration_ms} ms)")
+        if s.model_text:
+            out(f"   model: {s.model_text}")
+        for c in s.tool_calls:
+            out(f"   tool:    {c.tool}({json.dumps(c.input)})")
+            out(f"   request: {c.request or '(no request: nothing was run)'}  -> {c.status}{' ERROR' if c.is_error else ''}")
+            out(f"   result:  {c.result_summary}")
+
+
+def print_result(out: Callable[..., None], result: AgentResult) -> None:
+    """The final answer, its sources, and tokens, cost and time."""
+    out(f"\n{result.answer}")
+    if result.sources:
+        out("\nsources:")
+        for s in result.sources:
+            out(f"  {s}")
+    u = result.usage
+    cost = "n/a" if result.cost_usd is None else f"${result.cost_usd:.4f}"
+    out(
+        f"\n[{result.status}] {len(result.steps)} steps, {u.input_tokens} in / {u.output_tokens} out tokens"
+        f" (cached read {u.cache_read_tokens}, write {u.cache_write_tokens}), "
+        f"est. cost {cost}, {result.duration_ms / 1000:.1f}s"
+    )

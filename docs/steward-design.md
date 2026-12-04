@@ -58,6 +58,8 @@ Tool results can still contain text from outside (an import error message may qu
 | `rerun_import(quotes, from, to)` | Re-imports a range (idempotent upserts). Up to 31 days and 365 currency-days: runs. Larger: **creates a pending action** and does not run | write, limited |
 | `write_report(markdown)` | Writes `docs/data-reports/<YYYY-MM-DD>.md`. Its only file write | write, fixed path |
 
+**Why a one-currency gap is not yet a finding.** Tried on the real database: NGN has 10 missing business days (for example 25/03/2016 and 01/05/2017) that no other currency lacks. Asking Frankfurter shows the *source itself* has no NGN rate on those days (Nigerian holidays). So "missing for one currency only" is only a *suspicion*; `check_source` decides: `missing_at_source` means explained, `missing_locally` means a real gap to repair. The prompt says so.
+
 **Currency-year.** I read "more than one currency-year" as a volume: *number of currencies × number of days* above 365. A range of up to 31 days for up to 11 currencies is fine; 60 days, or 12 currencies for a month, needs my confirmation.
 
 **Never allowed** (no tool exists for any of these): deleting or editing rows, editing code, running git, reading or changing `.env`, running arbitrary SQL or commands.

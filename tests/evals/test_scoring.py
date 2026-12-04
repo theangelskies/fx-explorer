@@ -254,3 +254,12 @@ def test_typographic_dashes_are_read_like_plain_ones():
     assert mentions_date(text, "2023-11-27") and scoring.has_any_date(text)
     ok, _ = check_invented_numbers(text, ["GET /v1/x\n{\"a\":\"5.4\",\"b\":\"3.52\"}"], "q")
     assert ok
+
+
+def test_typographic_thousands_separators():
+    """A real model wrote '1 516.74' with a NARROW NO-BREAK SPACE (U+202F) as the thousands separator."""
+    nums = extract_numbers("to 1 516.74 NGN, high 1 852.80, avg 1,611.99, +67.8 %.")
+    assert [n.value for n in nums] == [Decimal("1516.74"), Decimal("1852.80"), Decimal("1611.99"), Decimal("67.8")]
+    assert nums[-1].percent and nums[-1].sign == "+"
+    # a plain space is not a separator: these are two numbers
+    assert [n.value for n in extract_numbers("25 100")] == [Decimal("25"), Decimal("100")]

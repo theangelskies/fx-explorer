@@ -33,9 +33,13 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     openrouter_api_key: SecretStr | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    # Requests per day the OpenRouter key may use: about 50 on the free tier, about 1000 after
+    # buying $10 of credit. Only used to ESTIMATE whether an eval run fits (see agent/usage.py).
+    openrouter_daily_limit: int = 50
     agent_model: str = "claude-sonnet-5-5"
     agent_dev_model: str = "claude-haiku-5-5"  # cheaper, for manual tries (--dev)
     agent_max_steps: int = 8
+    steward_max_steps: int = 15  # the data steward investigates more, so it gets more steps
     # AGENT_FAKE=1: the API's agent endpoints use a rule-based fake model (no key, no cost).
     # For schemathesis and demos. Never set it in production.
     agent_fake: bool = False

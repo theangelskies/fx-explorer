@@ -217,9 +217,11 @@ class OpenRouterModel:
         timeout_seconds: float = 90.0,
         client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        on_request: Callable[[], None] | None = None,
     ) -> None:
         if client is None and not api_key:
             raise ModelError("OPENROUTER_API_KEY is not set. Add it to your .env file.")
+        self._on_request = on_request  # called once per HTTP request (the daily request counter)
         self.name = model
         self._max_retries = max_retries
         self._max_tokens = max_tokens
@@ -244,6 +246,8 @@ class OpenRouterModel:
             ],
         }
         for attempt in range(self._max_retries + 1):
+            if self._on_request is not None:
+                self._on_request()
             try:
                 response = self._client.post("/chat/completions", json=body)
             except (httpx.TimeoutException, httpx.TransportError) as exc:

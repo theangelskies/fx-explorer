@@ -15,6 +15,7 @@ import sys
 from collections.abc import Sequence
 
 from fx_explorer.agent import cli as agent_cli
+from fx_explorer.steward import cli as steward_cli
 from fx_explorer.config import get_settings
 from fx_explorer.db.connection import create_pool
 from fx_explorer.frankfurter.client import FrankfurterClient, FrankfurterError
@@ -40,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fx_explorer", description="Frankfurter rates importer")
     sub = parser.add_subparsers(dest="command", required=True)
     agent_cli.add_parsers(sub)
+    steward_cli.add_parser(sub)
 
     imp = sub.add_parser("import", help="download rates and store them in PostgreSQL")
     imp.add_argument("--base", help="base currency (default: DEFAULT_BASE from .env)")
@@ -95,6 +97,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command in ("ask", "chat"):  # the "Ask your data" agent (Week 3)
         return agent_cli.run(args)
+    if args.command == "steward":  # the data steward agent (Week 3, part 2)
+        return steward_cli.run(args)
 
     # Options that cannot be combined.
     if args.incremental and (args.date or args.start or args.end):

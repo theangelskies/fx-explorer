@@ -59,7 +59,10 @@ _DATE_PATTERNS = [
 ]
 _DATE_RE = re.compile("|".join(_DATE_PATTERNS), re.I)
 _URL_RE = re.compile(r"(?:GET\s+)?/v1/\S+")
-_NUM_RE = re.compile(r"(?<![\w.])([-−+]?)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(\s?%)?(?!\w)")
+# Thousands separators: a comma, or a typographic space (no-break, narrow no-break, thin). Models
+# write "1 516.74" with U+202F. A plain space is NOT a separator ("25 100" would be two numbers).
+_THOUSANDS = "[,\u00a0\u202f\u2009]"
+_NUM_RE = re.compile(rf"(?<![\w.])([-−+]?)(\d{{1,3}}(?:{_THOUSANDS}\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?)(\s?%)?(?!\w)")
 
 
 @dataclass(frozen=True)
@@ -85,7 +88,7 @@ def extract_numbers(text: str) -> list[Num]:
     text = _URL_RE.sub(" ", _DATE_RE.sub(" ", normalize(text)))
     found = []
     for sign, digits, pct in _NUM_RE.findall(text):
-        digits = digits.replace(",", "")
+        digits = re.sub(_THOUSANDS, "", digits)
         try:
             value = Decimal(digits)
         except InvalidOperation:  # pragma: no cover

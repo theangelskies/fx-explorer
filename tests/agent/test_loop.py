@@ -263,3 +263,10 @@ def test_a_proposal_from_a_run_that_later_failed_is_dropped(api, toolbox):
     model = FakeModel([tool_response(("create_alert", CREATE)), ModelError("The AI model is unavailable right now.")])
     result = agent_with(model, toolbox).run("Alert me above 1.20")
     assert result.status == "error" and result.pending_action is None
+
+
+def test_the_model_error_message_is_kept_in_the_result(api, toolbox):
+    """The API's 503 detail and the steward's fallback report both quote it (it never holds the key)."""
+    model = FakeModel([ModelError("The AI model is unavailable right now (HTTP 429) after 4 attempts.")])
+    result = agent_with(model, toolbox).run("q")
+    assert result.status == "error" and result.error == "The AI model is unavailable right now (HTTP 429) after 4 attempts."
