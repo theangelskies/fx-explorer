@@ -37,6 +37,7 @@ Frankfurter API ──► client ──► parser ──► repository ──►
 | `api/` | The FastAPI app: routes, Problem Details errors, cursors, idempotency. |
 | `web/` | The React app, built only from `openapi.yaml`. |
 | `agent/` | The "Ask your data" agent: tools, prompt, the loop, the model wrapper, transcripts, CLI. |
+| `steward/` | The data steward agent: internal tools, prompt, runner, CLI. It reuses the same loop. |
 | `evals/` | The agent's eval set, ground truth computed with SQL, the scorer and the runner. |
 
 Each part only does its own job: the client never touches the database, the repositories never make HTTP calls, the importer contains neither SQL nor HTTP details, and the API never calls Frankfurter (it serves what the importer stored).
@@ -135,6 +136,8 @@ Settings live in `.env`:
 | `AGENT_MODEL` / `AGENT_DEV_MODEL` | Model for normal use / for the cheaper `--dev` tries (defaults `claude-sonnet-5-5` / `claude-haiku-5-5`) |
 | `AGENT_MAX_STEPS` | Safety stop: at most this many model calls per question (default 8) |
 | `AGENT_API_BASE_URL` | The API the agent's tools call (default `http://localhost:8000`) |
+| `STEWARD_MAX_STEPS` | Step limit for the data steward (default 15) |
+| `OPENROUTER_DAILY_LIMIT` | Requests per day your OpenRouter key may use (free about 50; used only to estimate whether an eval run fits) |
 | `AGENT_FAKE` | `1` = the API's agent endpoints use a fake model (tests, schemathesis, demos). Never in production |
 
 ## Week 2: API & web UI
@@ -378,6 +381,68 @@ uv run python evals/run.py --label baseline
 - The Ask page shows time-based hints while waiting, not the agent's live steps (the API answers in one go).
 - Answer quality depends on the model. Free or small models call tools less reliably than Claude; check the sources.
 - Conversations are capped at 20 questions and are not yet deleted automatically.
+
+## Data steward agent
+
+A second agent that looks after the **data** itself. The analyst answers a user's questions; the steward does the checking I used to do by hand after every import. Design: [`docs/steward-design.md`](docs/steward-design.md) · decision: [ADR 0010](docs/decisions/0010-data-steward-agent.md).
+
+### What it automates
+
+After an import (or once a day) it checks: did the import run and succeed; is any currency behind; are business days missing (and is a day missing for *every* currency, or only one); should a failed chunk be re-run; are there strange day-to-day jumps; is a jump real or a bug. Then it writes a short dated report in [`docs/data-reports/`](docs/data-reports/EXAMPLE.md).
+
+It needs an agent, not a script, because **what to look at next depends on what it finds**: all fine means stop in 3 steps; a failed run means read the error, re-run that small range and check the gap closed; a 15% jump means ask the source and decide whether it is real. (Real finding on this project's data: NGN has 10 "missing" business days, all Nigerian holidays where the *source itself* has no rate. The steward checks the source before calling a gap suspicious.)
+
+### How it differs from the analyst
+
+| | Analyst ("Ask your data") | Data steward |
+|---|---|---|
+| Who talks to it | users, with free text | nobody: runs from my terminal or a schedule |
+| Tools call | the **public API** over HTTP | **internal functions** (repositories + importer) |
+| Why | it takes outside text, so it may only do what any API client can | its input is fixed and it needs things the public API does not offer (import details, gap analysis, the source, imports) |
+| Can write | propose an alert (a human confirms) | idempotent imports and one report file |
+| Step limit | 8 | 15 |
+
+Both run on the **same loop** (`agent/loop.py`), the same model providers, transcripts and confirmation mechanism.
+
+### Tools
+
+| Tool | What it does | Kind |
+|---|---|---|
+| `coverage_summary` | per quote: first/last date, rows, days behind; the last import run | read |
+| `list_import_runs` | rows of `import_runs` (failed, partial…), newest first | read |
+| `find_gaps` | missing business days; for each, missing for all currencies (likely a holiday) or only this one (suspicious) | read |
+| `find_outliers` | day-to-day moves above a threshold, with both values | read |
+| `check_source` | asks Frankfurter for one day and compares: match / mismatch / missing at source / missing locally | read |
+| `run_incremental_import` | the same as `import --incremental` | write, allowed |
+| `rerun_import` | re-import a range: up to 31 days and 365 currency-days it runs; larger **becomes a pending action** | write, limited |
+| `write_report` | writes `docs/data-reports/<date>.md` (fixed path, never overwrites, must have all sections) | write, fixed path |
+
+### Safety rules
+
+- **Never** deletes or edits rows, edits code, runs git, or touches `.env`: there is no tool for any of it. The only repair is a re-import from the source, which only upserts.
+- An import over **31 days** or over **365 currency-days** (currencies × days) is not run: it needs your `y` in the terminal. From a schedule nothing is confirmed, and it is listed under **Needs human**.
+- `--dry-run` removes the two import tools entirely (the model cannot even try them).
+- Every finding is labelled `ok`, `explained`, `fixed` or `needs human` and cites the tool result behind it. Tool results are treated as data, never as instructions.
+- If it cannot finish (step limit, model down), the program writes a clearly marked **INCOMPLETE** report, so no day passes unrecorded.
+
+### How to run
+
+```bash
+uv run python -m fx_explorer steward --dry-run --dev   # read-only check + report, with the cheaper model
+uv run python -m fx_explorer steward --verbose         # may run small imports; asks before big ones
+```
+
+`--verbose` prints every step. Transcripts go to `logs/steward/` (gitignored). To run it **automatically** after work hours (a cron line or a systemd timer, explained line by line): [`docs/scheduling.md`](docs/scheduling.md), using [`scripts/daily-check.sh`](scripts/daily-check.sh).
+
+### Evaluating it
+
+[`evals/steward/`](evals/steward/) has 8 scenarios, each planting one problem in the **test** database with a fake data source (all-ok, a repairable failed run, a repairable one-currency gap, an all-currency holiday gap, a local-holiday gap, a fake jump, a real jump, a re-import too big to run). Scoring is deterministic: found the problem, right label, only allowed actions, asked before a big re-run, all report sections, steps used. A scripted "perfect steward" passes all 8 in the tests, so each scenario is solvable.
+
+```bash
+uv run python evals/run.py --suite steward --label baseline
+```
+
+**Eval results: not recorded yet.** A real run needs about 64 model requests (8 scenarios × about 8), more than one day of the OpenRouter free tier (about 50). The runner counts your requests and says what fits: use `--only` to split it over two days.
 
 ## Importing safely more than once (idempotency)
 

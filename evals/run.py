@@ -111,9 +111,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--label", default="", help="tag for the report file name, e.g. baseline, round1")
     parser.add_argument("--out-dir", type=Path, default=HERE / "results")
     parser.add_argument("--no-rebuild", action="store_true", help="don't recompute expected.json first")
+    parser.add_argument("--suite", choices=["analyst", "steward"], default="analyst",
+                        help="which agent to evaluate (default: analyst)")
+    parser.add_argument("--force", action="store_true", help="run even if the request estimate exceeds today's free-tier quota")
     args = parser.parse_args(argv)
 
     settings = get_settings()
+    if args.suite == "steward":  # the data steward: planted-problem scenarios on a test database
+        from evals.quota import fits_in_quota as steward_quota
+        from evals.steward.suite import run_suite
+
+        return run_suite(args, settings, steward_quota)
     questions = yaml.safe_load((HERE / "questions.yaml").read_text())
     if args.only:
         wanted = set(args.only.split(","))
@@ -133,6 +141,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: can't reach the API at {settings.agent_api_base_url}. Start it first:\n"
               "  uv run uvicorn fx_explorer.api.app:app --reload", file=sys.stderr)
         return 2
+    from evals.quota import fits_in_quota
+
+    if not fits_in_quota(settings, len(questions), 3, "question", args.force):
+        return 3
     try:
         agent = build_agent(settings, dev=args.dev)
     except ModelError as exc:
