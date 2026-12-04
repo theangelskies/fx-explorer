@@ -607,7 +607,7 @@ components:
         type: string
         minLength: 1
         maxLength: 100
-        not: {pattern: '\u0000'}   # no NUL character: the database cannot store it
+        not: {type: string, pattern: '\u0000'}   # no NUL character: the database cannot store it
       example: dollar
     HasRates:
       name: has_rates
@@ -1267,7 +1267,7 @@ components:
         note:
           type: [string, 'null']
           maxLength: 200
-          not: {pattern: '\u0000'}   # no NUL character: the database cannot store it
+          not: {type: string, pattern: '\u0000'}   # no NUL character: the database cannot store it
           description: Optional free text, without the NUL character (U+0000). Leaving it out and sending `null` both mean "no note".
 
     Alert:
@@ -1321,7 +1321,7 @@ components:
           minLength: 1
           maxLength: 1000
           pattern: '\S'
-          not: {pattern: '\u0000'}   # no NUL character: the database cannot store it
+          not: {type: string, pattern: '\u0000'}   # no NUL character: the database cannot store it
           description: The question, in any language. Must contain at least one non-space character, and no NUL character (U+0000).
           examples: ['How has EUR to NGN changed over the last 3 years?']
         conversation_id:

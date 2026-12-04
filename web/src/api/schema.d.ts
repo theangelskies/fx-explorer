@@ -613,7 +613,7 @@ export interface components {
             quote: components["schemas"]["CurrencyCode"];
             condition: components["schemas"]["AlertCondition"];
             threshold: components["schemas"]["Threshold"];
-            /** @description Optional free text. Leaving it out and sending `null` both mean "no note". */
+            /** @description Optional free text, without the NUL character (U+0000). Leaving it out and sending `null` both mean "no note". */
             note?: string | null;
         };
         Alert: {
@@ -637,7 +637,7 @@ export interface components {
         };
         AgentAskRequest: {
             /**
-             * @description The question, in any language. Must contain at least one non-space character.
+             * @description The question, in any language. Must contain at least one non-space character, and no NUL character (U+0000).
              * @example How has EUR to NGN changed over the last 3 years?
              */
             question: string;
