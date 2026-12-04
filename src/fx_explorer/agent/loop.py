@@ -22,11 +22,11 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from fx_explorer.agent.model import Model, ModelError, Usage, estimate_cost_usd
 from fx_explorer.agent.prompts import CurrencyContext, build_system_prompt
-from fx_explorer.agent.tools import TOOL_DEFINITIONS, PendingAction, ToolBox, ToolResult
+from fx_explorer.agent.tools import TOOL_DEFINITIONS, PendingAction, ToolResult
 from fx_explorer.agent.transcript import Step, ToolCallRecord, Transcript, summarize
 
 logger = logging.getLogger(__name__)
@@ -61,19 +61,41 @@ class AgentResult:
         }
 
 
+class ToolRunner(Protocol):
+    """What the loop needs from a tool set: run a tool by name, and clean up afterwards.
+    The analyst's ToolBox (public API over HTTP) and the steward's toolbox (internal functions)
+    both fit, which is what lets two different agents share this one loop."""
+
+    def run(self, name: str, tool_input: dict[str, Any]) -> ToolResult: ...
+
+    def close(self) -> None: ...
+
+
 class Agent:
+    """The loop. By default it is the analyst (its tool menu and prompt). The data steward passes
+    its own `tools` (the menu shown to the model) and `system_prompt` (a function returning the
+    prompt text), so the same loop, providers, transcripts and confirmation logic serve both."""
+
     def __init__(
         self,
         model: Model,
-        toolbox: ToolBox,
+        toolbox: ToolRunner,
         max_steps: int = 8,
         currencies: CurrencyContext | None = None,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        system_prompt: Callable[[], str] | None = None,
     ) -> None:
         self._model = model
         self._tools = toolbox
         self._max_steps = max_steps
-        self._currencies = currencies or CurrencyContext(toolbox)
+        self._tool_menu = TOOL_DEFINITIONS if tools is None else tools
+        self._system_prompt = system_prompt
+        # The analyst's prompt needs the stored-currency list; a custom prompt does not.
+        self._currencies = currencies or (
+            CurrencyContext(toolbox) if system_prompt is None else None  # type: ignore[arg-type]
+        )
         self._clock = clock
 
     @property
@@ -87,7 +109,10 @@ class Agent:
     def run(self, question: str, history: list[dict[str, Any]] | None = None) -> AgentResult:
         """Answer one question. For a follow-up, pass the previous result's `messages`."""
         started = self._clock()
-        system = build_system_prompt(self._currencies.get())
+        system = (
+            self._system_prompt() if self._system_prompt is not None
+            else build_system_prompt(self._currencies.get())  # type: ignore[union-attr]
+        )
         # Copy, then append. We never modify what came before.
         messages: list[dict[str, Any]] = [*(history or []), {"role": "user", "content": question}]
 
@@ -117,7 +142,7 @@ class Agent:
             # 1. Ask the model. (Retries for rate limits / outages happen inside the model.)
             t0 = self._clock()
             try:
-                reply = self._model.complete(system, messages, TOOL_DEFINITIONS)
+                reply = self._model.complete(system, messages, self._tool_menu)
             except ModelError as exc:
                 logger.error("Model call failed: %s", exc)
                 return finish(f"Sorry, I couldn't get an answer: {exc} Nothing was changed.", "error")
