@@ -19,5 +19,24 @@ services:
       retries: 10
       start_period: 60s  # first start creates the databases and can be slow
 
+  # Local telemetry: Grafana + an OpenTelemetry collector + Prometheus (metrics), Tempo (traces) and
+  # Loki (logs) in ONE container (Grafana's own "otel-lgtm" image; for development only).
+  # Off by default: start it with   docker compose --profile telemetry up -d lgtm
+  # Then Grafana is at http://localhost:3001 (login admin / admin).
+  lgtm:
+    image: grafana/otel-lgtm:0.42.0   # pinned, not "latest"
+    container_name: fx_explorer_lgtm
+    profiles: ["telemetry"]
+    restart: unless-stopped
+    ports:
+      # 127.0.0.1 = reachable only from this machine, never from the network
+      - "127.0.0.1:3001:3000"   # Grafana (host port 3001: 3000 is often taken by other dev servers)
+      - "127.0.0.1:4317:4317"   # OTLP over gRPC (not used by fx-explorer)
+      - "127.0.0.1:4318:4318"   # OTLP over HTTP (what fx-explorer sends to)
+    volumes:
+      # our dashboard, loaded automatically (Grafana reads every .yaml in this folder)
+      - ./grafana/provisioning/fx-explorer.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/fx-explorer.yaml:ro
+      - ./grafana/dashboards:/var/lib/fx-explorer-dashboards:ro
+
 volumes:
   pgdata:

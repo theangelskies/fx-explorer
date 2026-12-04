@@ -14,6 +14,7 @@ import logging
 import sys
 from collections.abc import Sequence
 
+from fx_explorer import telemetry
 from fx_explorer.agent import cli as agent_cli
 from fx_explorer.steward import cli as steward_cli
 from fx_explorer.config import get_settings
@@ -91,7 +92,22 @@ def print_backfill_summary(summary: BackfillSummary, base: str, quotes: Sequence
                   f"--quotes {','.join(quotes)} --from {start} --to {end}")
 
 
+SERVICE_NAMES = {"import": "fx-explorer-importer", "ask": "fx-explorer-analyst-cli",
+                 "chat": "fx-explorer-analyst-cli", "steward": "fx-explorer-steward"}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    """Run a command. Telemetry (if OTEL_ENABLED=1) is switched on for the whole command and flushed
+    at the end: these programs are short-lived, so without the flush the data would never be sent."""
+    command = build_parser().parse_args(argv).command
+    telemetry.setup_from_settings(SERVICE_NAMES.get(command, "fx-explorer"), get_settings())
+    try:
+        return _main(argv)
+    finally:
+        telemetry.shutdown()
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 

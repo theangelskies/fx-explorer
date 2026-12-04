@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     # NoDecode: don't try to read this value as JSON; our validator below splits the commas.
     default_quotes: Annotated[list[str], NoDecode] = ["USD", "GBP", "NGN", "JPY", "CHF", "CAD"]
 
+    # --- OpenTelemetry (docs: README, "Telemetry"). Off by default. ---
+    otel_enabled: bool = False
+    otel_endpoint: str = "http://localhost:4318"  # OTLP over HTTP: the local Grafana stack
+    otel_metric_interval_seconds: float = 10  # how often metrics are sent (short-lived commands flush at exit)
+
     # --- Week 3: the "Ask your data" agent ---
     # SecretStr: printing or logging the settings shows "**********", never the key.
     # Which service runs the model: "anthropic" or "openrouter" (OpenAI-style API, many models).

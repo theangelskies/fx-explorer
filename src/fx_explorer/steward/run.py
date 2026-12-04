@@ -53,6 +53,7 @@ def run_steward(
     agent = Agent(
         model, toolbox, max_steps=steps,
         tools=tool_definitions(dry_run),
+        name="steward",
         system_prompt=lambda: build_steward_prompt(settings.default_base, steps, dry_run, day),
     )
     result = agent.run(task_message(dry_run))

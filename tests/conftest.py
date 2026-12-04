@@ -1,5 +1,6 @@
 """Shared test setup. The integration tests use a REAL PostgreSQL: the fx_explorer_test database."""
 
+import os
 from pathlib import Path
 
 import psycopg
@@ -9,6 +10,10 @@ from alembic.config import Config
 
 from fx_explorer.config import get_settings
 from fx_explorer.db.connection import create_pool
+
+# Telemetry must be OFF in tests, even if .env turns it on: otherwise every test would try to send
+# data to a collector. (An environment variable beats .env.) The telemetry tests turn it on themselves.
+os.environ["OTEL_ENABLED"] = "0"
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 

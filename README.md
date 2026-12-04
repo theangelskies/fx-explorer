@@ -46,7 +46,7 @@ Each part only does its own job: the client never touches the database, the repo
 
 - **Importer & API:** Python 3.12 (managed with [uv](https://docs.astral.sh/uv/)), httpx, pydantic v2, psycopg 3, Alembic (plain SQL migrations), FastAPI + uvicorn, PostgreSQL 16 in Docker Compose.
 - **Tests & contract:** pytest, respx, schemathesis (property-based contract tests), PyYAML, Redocly CLI (lint + docs).
-- **Agent:** the official `anthropic` SDK (Claude) or OpenRouter's OpenAI-style API (called with httpx); the agent loop is written by hand, no agent framework.
+- **Agent:** the official `anthropic` SDK (Claude) or OpenRouter's OpenAI-style API (called with httpx); the agent loop is written by hand, no agent framework. **MCP:** the official `mcp` SDK. **Telemetry:** OpenTelemetry (SDK, OTLP/HTTP exporter, FastAPI instrumentation) into Grafana's `otel-lgtm` image.
 - **Web:** Node 22+, Vite, React, TypeScript, Tailwind CSS, React Router, TanStack Query, Recharts, openapi-typescript + openapi-fetch (types and client generated from the contract).
 
 ## Getting started
@@ -207,6 +207,8 @@ All under `/v1`. Decimals are strings (`"1.0948"`) to keep exact precision ([ADR
 | [0007](docs/decisions/0007-dashboard-endpoints.md) | Dashboard endpoints: biggest movers and latest import run |
 | [0008](docs/decisions/0008-tool-using-agent.md) | A tool-using agent: a hand-written loop over our own API (not the database, not a framework) |
 | [0009](docs/decisions/0009-agent-endpoint.md) | Agent endpoint: conversations and pending actions in PostgreSQL; confirm is idempotent |
+| [0010](docs/decisions/0010-data-steward-agent.md) | A data steward agent on the shared loop, with internal tools and limited writes |
+| [0011](docs/decisions/0011-mcp-server.md) | An MCP server for the analyst's tools; two-step alerts; schemas reused and validated |
 
 Template for new ones: [`docs/decisions/0000-template.md`](docs/decisions/0000-template.md).
 
@@ -444,6 +446,80 @@ uv run python evals/run.py --suite steward --label baseline
 
 **Eval results: not recorded yet.** A real run needs about 64 model requests (8 scenarios × about 8), more than one day of the OpenRouter free tier (about 50). The runner counts your requests and says what fits: use `--only` to split it over two days.
 
+## MCP server (use fx-explorer from other agents)
+
+An [MCP](https://modelcontextprotocol.io) server lets other agents (Claude Code, Claude Desktop, ChatGPT and others) use this app's data. It exposes the **analyst's tools** (the same ones, checked against `openapi.yaml`): `get_pair_trend`, `list_rates`, `get_movers`, `list_currencies`, `list_alerts`, plus a two-step alert flow: `create_alert` only **proposes**, and `confirm_alert(action_id)` creates it (with the action id as the `Idempotency-Key`). Design and the honest caveat: [ADR 0011](docs/decisions/0011-mcp-server.md). Code: [`src/fx_explorer/mcp_server.py`](src/fx_explorer/mcp_server.py).
+
+**Connect it to Claude Code** (the API must be running, because the tools call it: `uv run uvicorn fx_explorer.api.app:app`):
+
+```bash
+claude mcp add fx-explorer -- uv --directory /home/angie/projects/fx-explorer run python -m fx_explorer.mcp_server
+claude mcp list          # should show fx-explorer as connected  (inside Claude Code: /mcp)
+```
+
+`uv --directory …` makes the server start in the project folder, so it finds `.env`. For Claude Desktop, put the same command in its config:
+
+```json
+{ "mcpServers": { "fx-explorer": { "command": "uv",
+    "args": ["--directory", "/home/angie/projects/fx-explorer", "run", "python", "-m", "fx_explorer.mcp_server"] } } }
+```
+
+**Three things to try from Claude Code:**
+
+1. *"Using fx-explorer, how has EUR to NGN changed over the last 3 years? Cite your source."* (one trend call; the answer should quote the API's numbers and the request line)
+2. *"Which of the currencies fx-explorer stores moved most against the euro over the last year?"* (it must list the currencies, then check each one's trend)
+3. *"Alert me if EUR to USD goes above 1.20."* (it should **propose** and ask you; only after you say yes does it call `confirm_alert`)
+
+**Safety:** keep `confirm_alert` on "ask" in your client's tool permissions (Claude Code's default for non-read-only tools). Over MCP the calling model *could* confirm by itself, so the client's approval prompt is the human gate. The data steward's tools are not exposed.
+
+Check it without an agent: `uv run pytest tests/test_mcp_server.py` (in-memory and over real stdio).
+
+## Telemetry (OpenTelemetry to a local Grafana)
+
+Traces and metrics for the API, the importer and both agents, sent with [OpenTelemetry](https://opentelemetry.io) to a Grafana stack that runs in Docker on your machine. **Off by default.**
+
+**Turn it on**
+
+```bash
+docker compose --profile telemetry up -d lgtm     # Grafana + collector + Prometheus + Tempo + Loki in one container (grafana/otel-lgtm:0.42.0, ~1 GB)
+# in .env:  OTEL_ENABLED=1                         # then run the API / import / steward / ask as usual
+```
+
+Open **http://localhost:3001** (login `admin` / `admin`; port 3001 because 3000 is often taken) and the dashboard **fx-explorer**. It is loaded automatically from [`grafana/dashboards/fx-explorer.json`](grafana/dashboards/fx-explorer.json). Stop it with `docker compose --profile telemetry stop lgtm`. The data is not kept when the container is removed (it is a development tool).
+
+**What each panel means**
+
+| Panel | Shows | Look for |
+|---|---|---|
+| Requests per second, by route | how busy each endpoint is | an endpoint hit far more than expected |
+| Latency p50 / p95 (ms) | how long requests take (p95 = the slowest 5%) | p95 climbing |
+| Error rate (% of requests) | 5xx (our fault) and 4xx (rejected requests) | any 5xx at all |
+| Import rows per run | average rows inserted / updated / unchanged / rejected per run | `rejected` above 0; `updated` jumping (the source revised rates) |
+| Import runs by status; duration p95 | success, partial, failed; how long it takes | failed runs, a slow import |
+| Steps per run | model calls per agent run (limits: analyst 8, steward 15) | a rising average |
+| Runs by status | answered, max_steps, error, refused | `max_steps` or `error` |
+| Tool errors; tool calls | errors per tool, and how often each tool is used | one tool failing repeatedly |
+| Model latency p95; tokens | how slow the model is, how big the requests are | slow free models; token growth |
+
+The import and agent panels add up the final value of every process that reported in the selected time range, because each import or steward run is its own short-lived process. (The API process is long-lived, so its agent numbers count from when it started.)
+
+**Where to see each trace** (Grafana, left menu **Explore**, data source **Tempo**, then search by service name or use TraceQL):
+
+| What you ran | Service | Look for |
+|---|---|---|
+| An API request, or a question asked in the web app | `fx-explorer-api` | `GET /v1/...`; for `POST /v1/agent/ask` the `agent.run` span nests inside it, with one `agent.step` per model call and one `agent.tool` per tool call |
+| `python -m fx_explorer import ...` | `fx-explorer-importer` | `import.run` (attributes: status, fetched, inserted, updated, rejected) |
+| `python -m fx_explorer steward` | `fx-explorer-steward` | `agent.run` > `agent.step` > `agent.tool` (`coverage_summary`, `find_gaps`, `check_source`...), and an `import.run` inside a repair |
+| `python -m fx_explorer ask` / `chat` | `fx-explorer-analyst-cli` | the same agent spans |
+
+TraceQL example: `{ resource.service.name = "fx-explorer-steward" }`. Metrics are in the **Prometheus** data source under names starting `fx_` (for example `fx_agent_tool_errors_total`).
+
+**Privacy.** Telemetry holds **names and numbers only**: agent, model name, tool name, outcome, status codes, counts, durations, token counts. Never the user's question, tool inputs or results, report text, API keys, or exception messages (a failed span records only the exception's class name). URL query strings are removed from API spans, because the analyst's tool calls put question-derived text in them. Tests check all of this (`tests/test_telemetry.py`).
+
+**Settings:** `OTEL_ENABLED` (default 0), `OTEL_ENDPOINT` (default `http://localhost:4318`, OTLP over HTTP), `OTEL_METRIC_INTERVAL_SECONDS` (default 10). Short-lived commands flush their data when they finish. If the backend is not running nothing breaks: the data is simply dropped.
+
+**A gotcha worth knowing:** FastAPI 0.165 has OpenTelemetry built in and turns it on by itself when the packages are installed, but its log support fails with OpenTelemetry API 1.46. The app switches that built-in version off and uses the standard FastAPI instrumentation instead.
+
 ## Importing safely more than once (idempotency)
 
 Each rate is identified by three values: **date + base currency + quote currency**. This is the table's primary key, so the database itself refuses two rows with the same trio. When a rate is imported:
@@ -491,16 +567,21 @@ fx-explorer/
 ├── openapi.yaml          THE API contract (OpenAPI 3.1, the source of truth)
 ├── redocly.yaml          contract lint config
 ├── schemathesis.toml     contract-test settings (with reasons)
-├── src/fx_explorer/      importer, repositories, analytics, api/ (FastAPI), agent/ (Ask your data)
-├── evals/                agent eval set, expected answers (SQL), scorer, runner, results/
+├── src/fx_explorer/      importer, repositories, analytics, api/ (FastAPI), agent/ (Ask your data), steward/ (data steward), mcp_server.py, telemetry.py
+├── evals/                agent eval set, expected answers (SQL), scorer, runner, results/; steward/ = planted-problem scenarios
+├── scripts/              daily-check.sh (import + steward, for cron or a systemd timer)
+├── grafana/              the Grafana dashboard and its provisioning (telemetry)
 ├── migrations/           Alembic database migrations (raw SQL)
 ├── tests/                unit and integration tests; tests/api/ = endpoint + contract tests
 ├── web/                  React app (built only from openapi.yaml)
 ├── docs/
 │   ├── api-design.md     API design guidelines
 │   ├── ui-design.md      UI/UX design (design system, wireframes, states)
-│   ├── agent-design.md   how the agent works (loop, tools, rules, confirmation)
-│   ├── decisions/        decision records (ADRs 0001–0009)
+│   ├── agent-design.md   how the analyst agent works (loop, tools, rules, confirmation)
+│   ├── steward-design.md how the data steward works (tools, trust boundary, reports)
+│   ├── scheduling.md     running the daily check with cron or a systemd timer
+│   ├── data-reports/     the steward's dated reports (EXAMPLE.md shows the format)
+│   ├── decisions/        decision records (ADRs 0001–0011)
 │   ├── frankfurter-notes.md  observed Frankfurter facts and data coverage
 │   ├── api.html          rendered contract docs
 │   └── samples/          saved real API responses
@@ -512,7 +593,7 @@ fx-explorer/
 
 ## Roadmap
 
-**Done:** importer with idempotent upserts (Week 1) · multi-year backfill · contract-first REST API with Problem Details, cursor pagination, long-range trends and idempotent alerts · web dashboard (rates explorer, pair detail with trend panel and comparison, alerts, dashboard) · contract tests with schemathesis · the "Ask your data" agent (Week 3: tools, hand-written loop, CLI, API endpoints, web Ask page, eval harness).
+**Done:** importer with idempotent upserts (Week 1) · multi-year backfill · contract-first REST API with Problem Details, cursor pagination, long-range trends and idempotent alerts · web dashboard (rates explorer, pair detail with trend panel and comparison, alerts, dashboard) · contract tests with schemathesis · the "Ask your data" analyst agent (Week 3: tools, hand-written loop, CLI, API endpoints, web Ask page, eval harness) · the **data steward** agent on the same loop (internal tools, limited writes, dated reports, scheduling, planted-problem evals) · an **MCP server** exposing the analyst's tools to other agents · **OpenTelemetry** traces and metrics with a local Grafana dashboard.
 
 **Next:**
 
@@ -525,8 +606,10 @@ fx-explorer/
 - Count skipped self-pairs in the run summary, and store reject reasons in the database instead of only in the log.
 - Update `ARCHITECTURE.md`, which still describes the Week 1 importer only.
 - Run the tests, the contract lint, schemathesis and the web build automatically in CI.
-- **Run the eval and improve the prompt** (Week 3, Phase 8): the harness is built and tested, but no real-model baseline has been recorded yet (needs a real API key).
+- **Steward evals and a first real steward run:** the harness (8 planted-problem scenarios) and the steward are built and tested with scripted models, but the real-model runs are waiting for OpenRouter free-tier quota (about 64 requests for the suite; the runner says what fits per day). Then: the analyst's prompt-improvement rounds.
 - **Live progress for the Ask page:** a streaming variant of `askAgent` (server-sent events), so the UI can show the agent's real steps (contract gap G6).
 - **Retention for agent data:** conversations and decided actions are never deleted yet; expire them (they contain users' questions).
 - Refusal fallbacks (a second model when the first declines) and prompt-cache tuning for the Anthropic provider.
+- MCP over Streamable HTTP (for remote or shared use, with authentication) if more than one person needs it; today it is stdio, single user.
+- Telemetry: alerts in Grafana (a failed import, a steward `needs human`), logs through OpenTelemetry, and propagating traces between the API and the agent's own HTTP tool calls.
 - Week 4: scheduled jobs that use the agent (for example a daily briefing as a plain workflow, not an agent).
