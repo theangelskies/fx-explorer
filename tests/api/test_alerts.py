@@ -182,3 +182,8 @@ def test_405_allow_header_lists_every_method(seeded, method, path, allow):
     resp = seeded.request(method, path)
     assert resp.status_code == 405
     assert resp.headers["allow"] == allow
+
+
+def test_a_note_with_the_nul_character_is_a_422_not_a_500(seeded):
+    errors = errors_of(create(seeded, note="a\u0000b"))
+    assert errors == {"note": "Must not contain the NUL character (U+0000)."}

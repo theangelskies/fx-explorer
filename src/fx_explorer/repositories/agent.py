@@ -11,6 +11,18 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 
+def strip_nul(value: Any) -> Any:
+    """Remove the NUL character (U+0000) from every string inside `value`. PostgreSQL's JSONB cannot
+    store it, and a model's reply could contain one: dropping it is better than a failed save."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [strip_nul(v) for v in value]
+    if isinstance(value, dict):
+        return {k: strip_nul(v) for k, v in value.items()}
+    return value
+
+
 class ConversationChangedError(Exception):
     """Another request saved this conversation while we were working on it."""
 
@@ -68,6 +80,9 @@ class AgentRepository:
         version is still `expected_version`; if not, ConversationChangedError.
         new_action: (action id, tool, input).
         """
+        messages = strip_nul(messages)
+        if new_action is not None:
+            new_action = (new_action[0], new_action[1], strip_nul(new_action[2]))
         with self._pool.connection() as conn:
             if conversation_id is None:
                 conversation_id = conn.execute(

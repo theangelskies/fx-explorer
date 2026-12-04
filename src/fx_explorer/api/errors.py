@@ -120,9 +120,13 @@ def _friendly_message(err: dict[str, Any]) -> str:
         return f"Must contain between {ctx.get('min_length', 1)} and {ctx.get('max_length')} items."
     if kind == "string_pattern_mismatch":
         # Import here to avoid a circular import (params.py imports this module).
-        from fx_explorer.api.params import CODE_MESSAGE, CODE_PATTERN, DATE_MESSAGE, DATE_PATTERN
+        from fx_explorer.api.params import (
+            CODE_MESSAGE, CODE_PATTERN, DATE_MESSAGE, DATE_PATTERN, NO_NUL_MESSAGE, NO_NUL_PATTERN,
+        )
 
         pattern = ctx.get("pattern")
+        if pattern == NO_NUL_PATTERN:
+            return NO_NUL_MESSAGE
         if pattern == r"\S":  # the agent's question: at least one non-space character
             return "Must contain some text."
         if pattern == CODE_PATTERN:

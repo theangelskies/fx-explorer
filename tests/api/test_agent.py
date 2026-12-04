@@ -336,3 +336,24 @@ def test_simultaneous_confirms_create_exactly_one_alert(client, pool):
     assert 201 in statuses
     assert AlertRepository(pool).count() == 1                # never two
     assert client.post(f"/v1/agent/actions/{action_id}/confirm").status_code == 201  # and now a clean replay
+
+
+# ------------------------------------------------------------------ the NUL character (schemathesis found a 500)
+
+
+def test_a_question_with_the_nul_character_is_a_422_not_a_500(client):
+    body = problem(client.post("/v1/agent/ask", json={"question": "hi\u0000there"}), 422, "validation-error")
+    assert {"field": "question", "message": "Must not contain the NUL character (U+0000)."} in body["errors"]
+    assert client.post("/v1/agent/ask", json={"question": "\u0000"}).status_code == 422
+
+
+def test_saving_a_conversation_drops_nul_from_the_models_own_text(client, repo):
+    """The model could emit a NUL; PostgreSQL's JSONB cannot store it. It is removed, not a crash."""
+    from fx_explorer.repositories.agent import strip_nul
+
+    assert strip_nul({"a": ["x\u0000y", {"b": "\u0000"}], "n": 3}) == {"a": ["xy", {"b": ""}], "n": 3}
+    cid = repo.save_turn(conversation_id=None, expected_version=None, messages=[
+        {"role": "user", "content": "q"}, {"role": "assistant", "content": [{"type": "text", "text": "bad\u0000text"}]}],
+        new_action=("0b8f2f0e-6c3a-4a53-9a55-5d2d1f0c9d11", "create_alert", {"base": "EUR", "note": "n\u0000ote"}))
+    assert repo.get_conversation(cid).messages[1]["content"][0]["text"] == "badtext"
+    assert repo.get_action(uuid.UUID("0b8f2f0e-6c3a-4a53-9a55-5d2d1f0c9d11")).input["note"] == "note"

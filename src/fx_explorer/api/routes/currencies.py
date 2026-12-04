@@ -9,7 +9,7 @@ from fx_explorer.api.deps import currency_repository
 from fx_explorer.api.errors import ProblemError
 from fx_explorer.api.models import CurrencyOut, CurrencyType, Page, PageInfo
 from fx_explorer.api.pagination import decode_cursor, encode_cursor, invalid_cursor
-from fx_explorer.api.params import CODE_PATTERN
+from fx_explorer.api.params import CODE_PATTERN, NO_NUL_PATTERN
 from fx_explorer.repositories.currencies import CurrencyRepository, CurrencySummary
 
 router = APIRouter(tags=["Currencies"])
@@ -22,7 +22,7 @@ def _out(c: CurrencySummary) -> CurrencyOut:
 @router.get("/v1/currencies", response_model=Page[CurrencyOut])
 def list_currencies(
     type_: CurrencyType | None = Query(None, alias="type"),
-    q: str | None = Query(None, min_length=1, max_length=100),
+    q: str | None = Query(None, min_length=1, max_length=100, pattern=NO_NUL_PATTERN),
     # A plain bool would also accept yes/no/1/0/on/off. The contract says only true/false.
     has_rates: Literal["true", "false"] | None = Query(None),
     limit: int = Query(50, ge=1, le=200),

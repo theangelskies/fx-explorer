@@ -163,6 +163,14 @@ THRESHOLD_MESSAGE = 'Must be a number greater than 0 with at most 10 decimal pla
 AlertCondition = Literal["above", "below"]
 
 
+def _no_nul(value: str | None) -> str | None:
+    """PostgreSQL cannot store the NUL character (U+0000): reject it with a clear message (422)
+    instead of letting the database fail with a 500."""
+    if value is not None and "\x00" in value:
+        raise ValueError("Must not contain the NUL character (U+0000).")
+    return value
+
+
 class AlertCreateIn(BaseModel):
     """#/components/schemas/AlertCreate: checks the SHAPE of the body.
 
@@ -178,6 +186,8 @@ class AlertCreateIn(BaseModel):
     # Any, so a JSON number (1.2) gets our helpful message instead of "Must be a string".
     threshold: Any
     note: str | None = Field(default=None, max_length=200)
+
+    _note_no_nul = field_validator("note")(_no_nul)
 
     @field_validator("base", "quote")
     @classmethod
@@ -259,6 +269,8 @@ class AgentAskIn(BaseModel):
 
     question: str = Field(min_length=1, max_length=1000, pattern=r"\S")
     conversation_id: UUID | None = None
+
+    _question_no_nul = field_validator("question")(_no_nul)
 
 
 class AgentSourceOut(BaseModel):
