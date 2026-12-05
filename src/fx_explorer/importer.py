@@ -6,9 +6,11 @@ repositories to save it. It contains no SQL and no HTTP details.
 
 import datetime as dt
 import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from fx_explorer import telemetry
 from fx_explorer.backfill import BackfillPlan, plan_backfill
 from fx_explorer.frankfurter.client import FrankfurterClient, FrankfurterError
 from fx_explorer.parsing.currencies import parse_currencies
@@ -107,13 +109,20 @@ class Importer:
         run_id = self._runs.start(params)
         logger.info("Import run %d started: %s", run_id, {k: v for k, v in params.items() if v})
 
-        try:
-            summary = self._import(run_id, base, quotes, date, start, end, refresh_currencies)
-        except Exception as exc:
-            # Record the failure in import_runs, then let the error continue to the caller.
-            logger.error("Import run %d FAILED: %s", run_id, exc)
-            self._runs.finish(run_id, "failed", error_message=f"{type(exc).__name__}: {exc}")
-            raise
+        tel, started = telemetry.current(), time.monotonic()
+        with tel.span("import.run", base=base, quotes=len(quotes)) as span:  # names and numbers only
+            try:
+                summary = self._import(run_id, base, quotes, date, start, end, refresh_currencies)
+            except Exception as exc:
+                # Record the failure in import_runs, then let the error continue to the caller.
+                logger.error("Import run %d FAILED: %s", run_id, exc)
+                self._runs.finish(run_id, "failed", error_message=f"{type(exc).__name__}: {exc}")
+                tel.import_finished("failed", time.monotonic() - started)
+                raise
+            span.set_attributes({"status": summary.status, "fetched": summary.fetched, "inserted": summary.inserted,
+                                 "updated": summary.updated, "rejected": summary.rejected})
+            tel.import_finished(summary.status, time.monotonic() - started, summary.inserted, summary.updated,
+                                summary.unchanged, summary.rejected)
 
         logger.info(
             "Import run %d finished (%s): fetched=%d inserted=%d updated=%d unchanged=%d rejected=%d",

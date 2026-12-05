@@ -28,6 +28,7 @@ PROBLEM_TYPES: dict[str, tuple[int, str]] = {
     "not-found": (404, "Resource not found"),
     "method-not-allowed": (405, "Method not allowed"),
     "idempotency-key-in-use": (409, "Request with this idempotency key is in progress"),
+    "conflict": (409, "Request conflicts with the current state"),
     "validation-error": (422, "Request body is invalid"),
     "idempotency-key-reused": (422, "Idempotency key reused with a different request"),
     "internal-error": (500, "Internal server error"),
@@ -119,9 +120,15 @@ def _friendly_message(err: dict[str, Any]) -> str:
         return f"Must contain between {ctx.get('min_length', 1)} and {ctx.get('max_length')} items."
     if kind == "string_pattern_mismatch":
         # Import here to avoid a circular import (params.py imports this module).
-        from fx_explorer.api.params import CODE_MESSAGE, CODE_PATTERN, DATE_MESSAGE, DATE_PATTERN
+        from fx_explorer.api.params import (
+            CODE_MESSAGE, CODE_PATTERN, DATE_MESSAGE, DATE_PATTERN, NO_NUL_MESSAGE, NO_NUL_PATTERN,
+        )
 
         pattern = ctx.get("pattern")
+        if pattern == NO_NUL_PATTERN:
+            return NO_NUL_MESSAGE
+        if pattern == r"\S":  # the agent's question: at least one non-space character
+            return "Must contain some text."
         if pattern == CODE_PATTERN:
             return CODE_MESSAGE
         if pattern == DATE_PATTERN:
@@ -201,6 +208,13 @@ async def _http_handler(request: Request, exc: StarletteHTTPException) -> JSONRe
             request, "method-not-allowed",
             f"{request.method} is not allowed on {request.url.path}.",
             headers={"Allow": _allowed_methods(request, (exc.headers or {}).get("Allow", ""))},
+        )
+    if exc.status_code == 400 and exc.detail == "There was an error parsing the body":
+        # FastAPI's message for a body it cannot even decode (e.g. raw binary bytes sent as JSON).
+        # The contract says a bad request BODY is a 422, never a 400 (docs/api-design.md, section 4).
+        return problem_response(
+            request, "validation-error", count_detail(1, "field"),
+            [field_error("body", "Request body is not valid JSON.")],
         )
     if exc.status_code < 500:
         return problem_response(request, "invalid-parameters", str(exc.detail))

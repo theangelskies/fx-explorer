@@ -163,6 +163,14 @@ THRESHOLD_MESSAGE = 'Must be a number greater than 0 with at most 10 decimal pla
 AlertCondition = Literal["above", "below"]
 
 
+def _no_nul(value: str | None) -> str | None:
+    """PostgreSQL cannot store the NUL character (U+0000): reject it with a clear message (422)
+    instead of letting the database fail with a 500."""
+    if value is not None and "\x00" in value:
+        raise ValueError("Must not contain the NUL character (U+0000).")
+    return value
+
+
 class AlertCreateIn(BaseModel):
     """#/components/schemas/AlertCreate: checks the SHAPE of the body.
 
@@ -178,6 +186,8 @@ class AlertCreateIn(BaseModel):
     # Any, so a JSON number (1.2) gets our helpful message instead of "Must be a string".
     threshold: Any
     note: str | None = Field(default=None, max_length=200)
+
+    _note_no_nul = field_validator("note")(_no_nul)
 
     @field_validator("base", "quote")
     @classmethod
@@ -248,3 +258,86 @@ class ImportRunOut(BaseModel):
     updated: int
     rejected: int
     error_message: str | None
+
+
+# --------------------------------------------------------------------- agent (ADR 0009)
+
+class AgentAskIn(BaseModel):
+    """#/components/schemas/AgentAskRequest"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=1000, pattern=r"\S")
+    conversation_id: UUID | None = None
+
+    _question_no_nul = field_validator("question")(_no_nul)
+
+
+class AgentSourceOut(BaseModel):
+    """#/components/schemas/AgentSource"""
+
+    label: str
+    request: str
+
+
+class AgentToolCallOut(BaseModel):
+    """#/components/schemas/AgentToolCall"""
+
+    tool: str
+    input: dict[str, Any]
+    request: str | None
+    status: int | str | None
+    result_summary: str
+    is_error: bool
+    duration_ms: int
+
+
+class AgentStepOut(BaseModel):
+    """#/components/schemas/AgentStep"""
+
+    step: int
+    model_text: str
+    tool_calls: list[AgentToolCallOut]
+    input_tokens: int
+    output_tokens: int
+    duration_ms: int
+
+
+class AgentAlertOut(BaseModel):
+    """The proposed alert: #/components/schemas/AlertCreate (threshold stays the text the agent gave)."""
+
+    base: str
+    quote: str
+    condition: AlertCondition
+    threshold: str
+    note: str | None
+
+
+class AgentPendingActionOut(BaseModel):
+    """#/components/schemas/AgentPendingAction"""
+
+    id: UUID
+    tool: Literal["create_alert"]
+    status: Literal["pending", "confirmed", "cancelled"]
+    alert: AgentAlertOut
+
+
+class AgentUsageOut(BaseModel):
+    """#/components/schemas/AgentUsage"""
+
+    input_tokens: int
+    output_tokens: int
+    cost_usd: str | None
+    duration_ms: int
+
+
+class AgentAnswerOut(BaseModel):
+    """#/components/schemas/AgentAnswer"""
+
+    conversation_id: UUID
+    answer: str
+    status: Literal["answered", "max_steps", "refused"]
+    sources: list[AgentSourceOut]
+    steps: list[AgentStepOut]
+    pending_action: AgentPendingActionOut | None
+    usage: AgentUsageOut

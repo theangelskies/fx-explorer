@@ -1,6 +1,7 @@
 """import_runs table: one row per import, so we can see what happened and when."""
 
 import json
+from datetime import date
 from typing import Any, Literal
 
 from psycopg.rows import dict_row
@@ -56,3 +57,19 @@ class ImportRunRepository:
         with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
             cur.execute("SELECT * FROM import_runs ORDER BY started_at DESC, id DESC LIMIT 1")
             return cur.fetchone()
+
+    def list_runs(self, status: str | None = None, since: date | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """Runs newest first, optionally only one status and/or started on or after `since`."""
+        where, params = [], {"limit": limit}
+        if status is not None:
+            where.append("status = %(status)s")
+            params["status"] = status
+        if since is not None:
+            where.append("started_at >= %(since)s")
+            params["since"] = since
+        sql = "SELECT * FROM import_runs"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY started_at DESC, id DESC LIMIT %(limit)s"
+        with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            return cur.execute(sql, params).fetchall()

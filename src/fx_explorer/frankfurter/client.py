@@ -55,8 +55,10 @@ class FrankfurterClient:
         request_delay_seconds: float = 1,
         *,
         sleep: Callable[[float], None] = time.sleep,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._http = httpx.Client(base_url=base_url, timeout=timeout_seconds)
+        # `transport` lets tests and evals fake the data source for THIS client only.
+        self._http = httpx.Client(base_url=base_url, timeout=timeout_seconds, transport=transport)
         self._max_retries = max_retries
         self._request_delay = request_delay_seconds
         self._sleep = sleep  # replaced by a fake in tests so they run instantly

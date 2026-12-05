@@ -18,6 +18,8 @@ from fx_explorer.api.errors import ProblemError, field_error
 # digits in some regex engines.
 CODE_PATTERN = r"^[A-Z]{3,4}$"
 DATE_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+NO_NUL_PATTERN = r"^[^\x00]*$"  # PostgreSQL cannot store the NUL character (U+0000) in text or JSONB
+NO_NUL_MESSAGE = "Must not contain the NUL character (U+0000)."
 MAX_QUOTES = 50
 
 CODE_MESSAGE = "Must be a currency code of 3–4 uppercase letters, e.g. USD."

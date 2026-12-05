@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Annotated
 
-from pydantic import field_validator
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -26,12 +26,44 @@ class Settings(BaseSettings):
     # NoDecode: don't try to read this value as JSON; our validator below splits the commas.
     default_quotes: Annotated[list[str], NoDecode] = ["USD", "GBP", "NGN", "JPY", "CHF", "CAD"]
 
+    # --- OpenTelemetry (docs: README, "Telemetry"). Off by default. ---
+    otel_enabled: bool = False
+    otel_endpoint: str = "http://localhost:4318"  # OTLP over HTTP: the local Grafana stack
+    otel_metric_interval_seconds: float = 10  # how often metrics are sent (short-lived commands flush at exit)
+
+    # --- Week 3: the "Ask your data" agent ---
+    # SecretStr: printing or logging the settings shows "**********", never the key.
+    # Which service runs the model: "anthropic" or "openrouter" (OpenAI-style API, many models).
+    agent_provider: str = "anthropic"
+    anthropic_api_key: SecretStr | None = None
+    openrouter_api_key: SecretStr | None = None
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    # Requests per day the OpenRouter key may use: about 50 on the free tier, about 1000 after
+    # buying $10 of credit. Only used to ESTIMATE whether an eval run fits (see agent/usage.py).
+    openrouter_daily_limit: int = 50
+    agent_model: str = "claude-sonnet-5-5"
+    agent_dev_model: str = "claude-haiku-5-5"  # cheaper, for manual tries (--dev)
+    agent_max_steps: int = 8
+    steward_max_steps: int = 15  # the data steward investigates more, so it gets more steps
+    # AGENT_FAKE=1: the API's agent endpoints use a rule-based fake model (no key, no cost).
+    # For schemathesis and demos. Never set it in production.
+    agent_fake: bool = False
+    agent_api_base_url: str = "http://localhost:8000"  # the agent calls OUR API here
+
     @field_validator("default_quotes", mode="before")
     @classmethod
     def _split_quotes(cls, value: object) -> object:
         """Allow DEFAULT_QUOTES=USD,GBP,NGN in .env (a plain comma-separated string)."""
         if isinstance(value, str):
             return [code.strip().upper() for code in value.split(",") if code.strip()]
+        return value
+
+    @field_validator("agent_provider")
+    @classmethod
+    def _known_provider(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in ("anthropic", "openrouter"):
+            raise ValueError("AGENT_PROVIDER must be 'anthropic' or 'openrouter'")
         return value
 
     @field_validator("default_base")

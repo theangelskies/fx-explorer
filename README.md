@@ -1,6 +1,6 @@
 # fx-explorer
 
-A small Python app that downloads currency exchange rates from the [Frankfurter API](https://frankfurter.dev), checks and cleans them, and stores them in a PostgreSQL database running in Docker. On top of the stored data sits a **REST API** (designed contract-first in [`openapi.yaml`](openapi.yaml)) and a **web dashboard** built only from that contract.
+A small Python app that downloads currency exchange rates from the [Frankfurter API](https://frankfurter.dev), checks and cleans them, and stores them in a PostgreSQL database running in Docker. On top of the stored data sits a **REST API** (designed contract-first in [`openapi.yaml`](openapi.yaml)), a **web dashboard** built only from that contract, and an **"Ask your data" analyst agent** that answers questions in plain English by calling that API.
 
 You can run the importer as often as you like. Importing the same data twice never creates duplicates.
 
@@ -36,6 +36,9 @@ Frankfurter API ──► client ──► parser ──► repository ──►
 | `analytics/trends.py` | Pure trend maths (change, annualised change, volatility, moving averages), exact `Decimal`. |
 | `api/` | The FastAPI app: routes, Problem Details errors, cursors, idempotency. |
 | `web/` | The React app, built only from `openapi.yaml`. |
+| `agent/` | The "Ask your data" agent: tools, prompt, the loop, the model wrapper, transcripts, CLI. |
+| `steward/` | The data steward agent: internal tools, prompt, runner, CLI. It reuses the same loop. |
+| `evals/` | The agent's eval set, ground truth computed with SQL, the scorer and the runner. |
 
 Each part only does its own job: the client never touches the database, the repositories never make HTTP calls, the importer contains neither SQL nor HTTP details, and the API never calls Frankfurter (it serves what the importer stored).
 
@@ -43,6 +46,7 @@ Each part only does its own job: the client never touches the database, the repo
 
 - **Importer & API:** Python 3.12 (managed with [uv](https://docs.astral.sh/uv/)), httpx, pydantic v2, psycopg 3, Alembic (plain SQL migrations), FastAPI + uvicorn, PostgreSQL 16 in Docker Compose.
 - **Tests & contract:** pytest, respx, schemathesis (property-based contract tests), PyYAML, Redocly CLI (lint + docs).
+- **Agent:** the official `anthropic` SDK (Claude) or OpenRouter's OpenAI-style API (called with httpx); the agent loop is written by hand, no agent framework. **MCP:** the official `mcp` SDK. **Telemetry:** OpenTelemetry (SDK, OTLP/HTTP exporter, FastAPI instrumentation) into Grafana's `otel-lgtm` image.
 - **Web:** Node 22+, Vite, React, TypeScript, Tailwind CSS, React Router, TanStack Query, Recharts, openapi-typescript + openapi-fetch (types and client generated from the contract).
 
 ## Getting started
@@ -127,6 +131,14 @@ Settings live in `.env`:
 | `REQUEST_DELAY_SECONDS` | Pause between requests (default 1) |
 | `DEFAULT_BASE` | Base currency (default EUR) |
 | `DEFAULT_QUOTES` | Currencies to import by default (default USD,GBP,NGN,JPY,CHF,CAD) |
+| `AGENT_PROVIDER` | Which service runs the model: `anthropic` (default) or `openrouter` |
+| `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` | **Secrets.** Only in `.env`, never committed, logged or printed |
+| `AGENT_MODEL` / `AGENT_DEV_MODEL` | Model for normal use / for the cheaper `--dev` tries (defaults `claude-sonnet-5-5` / `claude-haiku-5-5`) |
+| `AGENT_MAX_STEPS` | Safety stop: at most this many model calls per question (default 8) |
+| `AGENT_API_BASE_URL` | The API the agent's tools call (default `http://localhost:8000`) |
+| `STEWARD_MAX_STEPS` | Step limit for the data steward (default 15) |
+| `OPENROUTER_DAILY_LIMIT` | Requests per day your OpenRouter key may use (free about 50; used only to estimate whether an eval run fits) |
+| `AGENT_FAKE` | `1` = the API's agent endpoints use a fake model (tests, schemathesis, demos). Never in production |
 
 ## Week 2: API & web UI
 
@@ -174,6 +186,9 @@ All under `/v1`. Decimals are strings (`"1.0948"`) to keep exact precision ([ADR
 | GET | `/v1/alerts` | `listAlerts` | Alerts, filter `status=triggered\|waiting`; cursor pages |
 | GET | `/v1/alerts/{id}` | `getAlert` | One alert with live `current_rate` and `triggered` |
 | DELETE | `/v1/alerts/{id}` | `deleteAlert` | Delete an alert (204, then 404) |
+| POST | `/v1/agent/ask` | `askAgent` | Ask the analyst agent a question; answer, sources, steps, pending action (Week 3) |
+| POST | `/v1/agent/actions/{id}/confirm` | `confirmAgentAction` | Create the alert the agent proposed (idempotent) |
+| POST | `/v1/agent/actions/{id}/cancel` | `cancelAgentAction` | Drop the proposed alert (204) |
 
 **Idempotent alert creation** ([ADR 0006](docs/decisions/0006-idempotent-alert-creation.md)): send `Idempotency-Key: <uuid>` and retrying the same request returns the stored `201` (same alert) with `Idempotent-Replayed: true` instead of creating a duplicate; the same key with a different body gives 422, and while the first request is still running, 409.
 
@@ -190,6 +205,10 @@ All under `/v1`. Decimals are strings (`"1.0948"`) to keep exact precision ([ADR
 | [0005](docs/decisions/0005-long-range-trends.md) | Long-range windows and server-side trend statistics (volatility uses √365) |
 | [0006](docs/decisions/0006-idempotent-alert-creation.md) | Idempotent alert creation with an `Idempotency-Key` |
 | [0007](docs/decisions/0007-dashboard-endpoints.md) | Dashboard endpoints: biggest movers and latest import run |
+| [0008](docs/decisions/0008-tool-using-agent.md) | A tool-using agent: a hand-written loop over our own API (not the database, not a framework) |
+| [0009](docs/decisions/0009-agent-endpoint.md) | Agent endpoint: conversations and pending actions in PostgreSQL; confirm is idempotent |
+| [0010](docs/decisions/0010-data-steward-agent.md) | A data steward agent on the shared loop, with internal tools and limited writes |
+| [0011](docs/decisions/0011-mcp-server.md) | An MCP server for the analyst's tools; two-step alerts; schemas reused and validated |
 
 Template for new ones: [`docs/decisions/0000-template.md`](docs/decisions/0000-template.md).
 
@@ -227,7 +246,8 @@ With the API (`uv run uvicorn fx_explorer.api.app:app --reload`) and the web app
 ```bash
 uv run pytest                                   # unit, integration and in-process contract tests
 npx @redocly/cli lint openapi.yaml              # the contract: 0 errors expected
-uv run schemathesis run openapi.yaml --url http://localhost:8000   # contract tests against a running API
+uv run schemathesis run openapi.yaml --url http://localhost:8000   # contract tests against a running API (see the warning below)
+uv run pytest tests/agent tests/evals                              # the agent and the eval scorer (no API calls, no cost)
 (cd web && npm run build)                       # the web app type-checks against the contract
 ```
 
@@ -235,7 +255,7 @@ Client and parser tests use mocked HTTP responses, so they need no network. Inte
 
 `tests/api/test_contract.py` runs schemathesis in-process against every operation. [`schemathesis.toml`](schemathesis.toml) lists, with reasons, the few rules a JSON Schema can't express (a cursor must be one we issued, a currency must exist, an idempotent replay may point at a deleted alert).
 
-⚠️ A schemathesis run against your **main** database's API sends real `POST /v1/alerts` requests and leaves idempotency keys behind. Either add `--exclude-operation-id createAlert`, or run the API against the test database: `(set -a; . ./.env; set +a; DATABASE_URL="$TEST_DATABASE_URL" uv run uvicorn fx_explorer.api.app:app --port 8001)`.
+⚠️ A schemathesis run against your **main** database's API sends real `POST /v1/alerts` requests and leaves idempotency keys behind. Either add `--exclude-operation-id createAlert`, or run the API against the test database: `(set -a; . ./.env; set +a; DATABASE_URL="$TEST_DATABASE_URL" AGENT_FAKE=1 uv run uvicorn fx_explorer.api.app:app --port 8001)`. `AGENT_FAKE=1` matters: without it schemathesis would call the real language model on every `/v1/agent/ask` test.
 
 ### Looking at the data
 
@@ -272,6 +292,233 @@ SELECT rate_date, quote, prev_rate, rate,
 FROM daily WHERE prev_rate IS NOT NULL
 ORDER BY abs((rate - prev_rate) / prev_rate) DESC LIMIT 5;
 ```
+
+## Week 3: Ask your data
+
+An **analyst agent** inside the app. You ask a question in plain English ("How has EUR→NGN changed over the last 3 years?"); it decides which of **this app's own API endpoints** to call, reads the results, repeats until it has enough, and answers **with its sources**. It can also *propose* a rate alert, but it never creates one without your explicit yes. Design: [`docs/agent-design.md`](docs/agent-design.md) · decisions: [ADR 0008](docs/decisions/0008-tool-using-agent.md), [ADR 0009](docs/decisions/0009-agent-endpoint.md).
+
+### The loop
+
+The model can only **ask** for tools; our code runs them. It only knows what the tools return.
+
+```
+                 ┌──────────────────────────────────────────────┐
+                 │                                              │
+ question ─► [ model thinks ] ──text only──► ANSWER (with sources)│
+                 │   ▲                                          │
+        tool_use │   │ tool_result                              │
+                 ▼   │                                          │
+           [ our loop runs the tool ] ──HTTP──► our API ──► DB   │
+                 │                                              │
+                 └─ steps == AGENT_MAX_STEPS? ──yes──► "I couldn't finish…"
+```
+
+The code is [`agent/loop.py`](src/fx_explorer/agent/loop.py) (about 100 lines of logic). The conversation history only ever grows: earlier turns are never edited.
+
+### Tools
+
+Each tool is one existing endpoint (a test checks every tool's input schema against `openapi.yaml`, so they can't drift):
+
+| Tool | Endpoint | Kind |
+|---|---|---|
+| `get_pair_trend(base, quote, window)` | `GET /v1/pairs/{base}/{quote}` | read |
+| `list_rates(base, quotes, from, to, limit)` | `GET /v1/rates` | read |
+| `get_movers(base)` | `GET /v1/movers` | read |
+| `list_currencies(q)` | `GET /v1/currencies` | read |
+| `list_alerts(status)` | `GET /v1/alerts` | read |
+| `create_alert(base, quote, condition, threshold, note)` | `POST /v1/alerts` | **write: needs confirmation** |
+
+### Safety rules
+
+- **Every number comes from a tool result** in that conversation. Long-range statistics (changes over years, volatility…) are never computed by the model: it quotes what the API returns. Simple arithmetic (amount × rate) is allowed and must show the rate used.
+- **No writes without confirmation.** When the model calls `create_alert`, the loop does **not** run it. It records a *pending action* and tells the model "not executed, ask the user". Only a human pressing Confirm creates the alert, using the action id as the `Idempotency-Key` (a double click or retry can never create two alerts). The eval never confirms.
+- **Tools call the API over HTTP, never the database.**
+- **No predictions, no financial advice.** Trend answers say that past trends don't predict future rates.
+- **Secrets** live only in `.env`; the key is never printed, logged or stored in a transcript.
+
+### How to run
+
+```bash
+# 1. in .env: AGENT_PROVIDER=anthropic + ANTHROPIC_API_KEY, or AGENT_PROVIDER=openrouter + OPENROUTER_API_KEY
+#    and AGENT_MODEL (see Configuration). The API must be running (it is what the tools call):
+uv run uvicorn fx_explorer.api.app:app --reload
+uv run alembic upgrade head          # once: creates the agent_conversations / agent_actions tables
+
+# 2. from the terminal
+uv run python -m fx_explorer ask "How has EUR to NGN moved over the last 3 years?"
+uv run python -m fx_explorer chat --verbose --dev    # several questions; asks "Confirm? [y/N]" for alerts
+#    --verbose prints every step (tool, request, result, tokens); --dev uses AGENT_DEV_MODEL.
+#    Every run is saved as JSON in logs/agent/ (gitignored).
+
+# 3. in the web app: http://localhost:5173/ask (npm run dev in web/), or the "Ask your data" card on the dashboard
+```
+
+Over HTTP (conversation id and the pending action's id come from the answers):
+
+```bash
+curl -s -X POST localhost:8000/v1/agent/ask -H 'Content-Type: application/json' \
+  -d '{"question": "Alert me if EUR to USD goes above 1.20", "conversation_id": null}'
+curl -s -X POST localhost:8000/v1/agent/actions/<pending_action.id>/confirm     # creates the alert (201; repeating it replays the same alert)
+curl -s -X POST localhost:8000/v1/agent/actions/<pending_action.id>/cancel      # or drop it (204)
+```
+
+No key, no cost: `AGENT_FAKE=1 uv run uvicorn fx_explorer.api.app:app` serves the same endpoints with a fake model. (With a real database, confirming its pretend alert creates a real alert.)
+
+### Evaluating it
+
+[`evals/`](evals/README.md) holds 18 questions in 7 categories (single fact, trend, comparison, conversion, missing data, refusal, writes). The correct answers are **computed from the database with SQL** (`evals/build_expected.py`), not typed by hand. `evals/run.py` runs the real agent on every question (fresh conversation each, writes never confirmed) and writes a dated report to `evals/results/`.
+
+```bash
+uv run python evals/run.py --label baseline
+```
+
+**Latest score and cost: not recorded yet.** The eval harness and scorer are built and unit-tested, but no run with a real model has been done, so there is no baseline to show. When there is, it goes here: `score N/18 · cost $X.XX · report: evals/results/<file>.md`. Only the system prompt and tool descriptions may be changed to improve a score, never the expected answers.
+
+### Known limitations
+
+- **Reference rates only** (blended from central banks), not bank or card quotes, and only EUR-based pairs: there are no cross rates (USD→GBP) and no conversion endpoint.
+- **No news:** it can describe what a rate did, but not explain why.
+- **No predictions and no financial advice**, by design.
+- History in the database starts at 2016-01-01 unless you backfill further; the agent says so when you ask about earlier dates.
+- The Ask page shows time-based hints while waiting, not the agent's live steps (the API answers in one go).
+- Answer quality depends on the model. Free or small models call tools less reliably than Claude; check the sources.
+- Conversations are capped at 20 questions and are not yet deleted automatically.
+
+## Data steward agent
+
+A second agent that looks after the **data** itself. The analyst answers a user's questions; the steward does the checking I used to do by hand after every import. Design: [`docs/steward-design.md`](docs/steward-design.md) · decision: [ADR 0010](docs/decisions/0010-data-steward-agent.md).
+
+### What it automates
+
+After an import (or once a day) it checks: did the import run and succeed; is any currency behind; are business days missing (and is a day missing for *every* currency, or only one); should a failed chunk be re-run; are there strange day-to-day jumps; is a jump real or a bug. Then it writes a short dated report in [`docs/data-reports/`](docs/data-reports/EXAMPLE.md).
+
+It needs an agent, not a script, because **what to look at next depends on what it finds**: all fine means stop in 3 steps; a failed run means read the error, re-run that small range and check the gap closed; a 15% jump means ask the source and decide whether it is real. (Real finding on this project's data: NGN has 10 "missing" business days, all Nigerian holidays where the *source itself* has no rate. The steward checks the source before calling a gap suspicious.)
+
+### How it differs from the analyst
+
+| | Analyst ("Ask your data") | Data steward |
+|---|---|---|
+| Who talks to it | users, with free text | nobody: runs from my terminal or a schedule |
+| Tools call | the **public API** over HTTP | **internal functions** (repositories + importer) |
+| Why | it takes outside text, so it may only do what any API client can | its input is fixed and it needs things the public API does not offer (import details, gap analysis, the source, imports) |
+| Can write | propose an alert (a human confirms) | idempotent imports and one report file |
+| Step limit | 8 | 15 |
+
+Both run on the **same loop** (`agent/loop.py`), the same model providers, transcripts and confirmation mechanism.
+
+### Tools
+
+| Tool | What it does | Kind |
+|---|---|---|
+| `coverage_summary` | per quote: first/last date, rows, days behind; the last import run | read |
+| `list_import_runs` | rows of `import_runs` (failed, partial…), newest first | read |
+| `find_gaps` | missing business days; for each, missing for all currencies (likely a holiday) or only this one (suspicious) | read |
+| `find_outliers` | day-to-day moves above a threshold, with both values | read |
+| `check_source` | asks Frankfurter for one day and compares: match / mismatch / missing at source / missing locally | read |
+| `run_incremental_import` | the same as `import --incremental` | write, allowed |
+| `rerun_import` | re-import a range: up to 31 days and 365 currency-days it runs; larger **becomes a pending action** | write, limited |
+| `write_report` | writes `docs/data-reports/<date>.md` (fixed path, never overwrites, must have all sections) | write, fixed path |
+
+### Safety rules
+
+- **Never** deletes or edits rows, edits code, runs git, or touches `.env`: there is no tool for any of it. The only repair is a re-import from the source, which only upserts.
+- An import over **31 days** or over **365 currency-days** (currencies × days) is not run: it needs your `y` in the terminal. From a schedule nothing is confirmed, and it is listed under **Needs human**.
+- `--dry-run` removes the two import tools entirely (the model cannot even try them).
+- Every finding is labelled `ok`, `explained`, `fixed` or `needs human` and cites the tool result behind it. Tool results are treated as data, never as instructions.
+- If it cannot finish (step limit, model down), the program writes a clearly marked **INCOMPLETE** report, so no day passes unrecorded.
+
+### How to run
+
+```bash
+uv run python -m fx_explorer steward --dry-run --dev   # read-only check + report, with the cheaper model
+uv run python -m fx_explorer steward --verbose         # may run small imports; asks before big ones
+```
+
+`--verbose` prints every step. Transcripts go to `logs/steward/` (gitignored). To run it **automatically** after work hours (a cron line or a systemd timer, explained line by line): [`docs/scheduling.md`](docs/scheduling.md), using [`scripts/daily-check.sh`](scripts/daily-check.sh).
+
+### Evaluating it
+
+[`evals/steward/`](evals/steward/) has 8 scenarios, each planting one problem in the **test** database with a fake data source (all-ok, a repairable failed run, a repairable one-currency gap, an all-currency holiday gap, a local-holiday gap, a fake jump, a real jump, a re-import too big to run). Scoring is deterministic: found the problem, right label, only allowed actions, asked before a big re-run, all report sections, steps used. A scripted "perfect steward" passes all 8 in the tests, so each scenario is solvable.
+
+```bash
+uv run python evals/run.py --suite steward --label baseline
+```
+
+**Eval results: not recorded yet.** A real run needs about 64 model requests (8 scenarios × about 8), more than one day of the OpenRouter free tier (about 50). The runner counts your requests and says what fits: use `--only` to split it over two days.
+
+## MCP server (use fx-explorer from other agents)
+
+An [MCP](https://modelcontextprotocol.io) server lets other agents (Claude Code, Claude Desktop, ChatGPT and others) use this app's data. It exposes the **analyst's tools** (the same ones, checked against `openapi.yaml`): `get_pair_trend`, `list_rates`, `get_movers`, `list_currencies`, `list_alerts`, plus a two-step alert flow: `create_alert` only **proposes**, and `confirm_alert(action_id)` creates it (with the action id as the `Idempotency-Key`). Design and the honest caveat: [ADR 0011](docs/decisions/0011-mcp-server.md). Code: [`src/fx_explorer/mcp_server.py`](src/fx_explorer/mcp_server.py).
+
+**Connect it to Claude Code** (the API must be running, because the tools call it: `uv run uvicorn fx_explorer.api.app:app`):
+
+```bash
+claude mcp add fx-explorer -- uv --directory /home/angie/projects/fx-explorer run python -m fx_explorer.mcp_server
+claude mcp list          # should show fx-explorer as connected  (inside Claude Code: /mcp)
+```
+
+`uv --directory …` makes the server start in the project folder, so it finds `.env`. For Claude Desktop, put the same command in its config:
+
+```json
+{ "mcpServers": { "fx-explorer": { "command": "uv",
+    "args": ["--directory", "/home/angie/projects/fx-explorer", "run", "python", "-m", "fx_explorer.mcp_server"] } } }
+```
+
+**Three things to try from Claude Code:**
+
+1. *"Using fx-explorer, how has EUR to NGN changed over the last 3 years? Cite your source."* (one trend call; the answer should quote the API's numbers and the request line)
+2. *"Which of the currencies fx-explorer stores moved most against the euro over the last year?"* (it must list the currencies, then check each one's trend)
+3. *"Alert me if EUR to USD goes above 1.20."* (it should **propose** and ask you; only after you say yes does it call `confirm_alert`)
+
+**Safety:** keep `confirm_alert` on "ask" in your client's tool permissions (Claude Code's default for non-read-only tools). Over MCP the calling model *could* confirm by itself, so the client's approval prompt is the human gate. The data steward's tools are not exposed.
+
+Check it without an agent: `uv run pytest tests/test_mcp_server.py` (in-memory and over real stdio).
+
+## Telemetry (OpenTelemetry to a local Grafana)
+
+Traces and metrics for the API, the importer and both agents, sent with [OpenTelemetry](https://opentelemetry.io) to a Grafana stack that runs in Docker on your machine. **Off by default.**
+
+**Turn it on**
+
+```bash
+docker compose --profile telemetry up -d lgtm     # Grafana + collector + Prometheus + Tempo + Loki in one container (grafana/otel-lgtm:0.42.0, ~1 GB)
+# in .env:  OTEL_ENABLED=1                         # then run the API / import / steward / ask as usual
+```
+
+Open **http://localhost:3001** (login `admin` / `admin`; port 3001 because 3000 is often taken) and the dashboard **fx-explorer**. It is loaded automatically from [`grafana/dashboards/fx-explorer.json`](grafana/dashboards/fx-explorer.json). Stop it with `docker compose --profile telemetry stop lgtm`. The data is not kept when the container is removed (it is a development tool).
+
+**What each panel means**
+
+| Panel | Shows | Look for |
+|---|---|---|
+| Requests per second, by route | how busy each endpoint is | an endpoint hit far more than expected |
+| Latency p50 / p95 (ms) | how long requests take (p95 = the slowest 5%) | p95 climbing |
+| Error rate (% of requests) | 5xx (our fault) and 4xx (rejected requests) | any 5xx at all |
+| Import rows per run | average rows inserted / updated / unchanged / rejected per run | `rejected` above 0; `updated` jumping (the source revised rates) |
+| Import runs by status; duration p95 | success, partial, failed; how long it takes | failed runs, a slow import |
+| Steps per run | model calls per agent run (limits: analyst 8, steward 15) | a rising average |
+| Runs by status | answered, max_steps, error, refused | `max_steps` or `error` |
+| Tool errors; tool calls | errors per tool, and how often each tool is used | one tool failing repeatedly |
+| Model latency p95; tokens | how slow the model is, how big the requests are | slow free models; token growth |
+
+The import and agent panels add up the final value of every process that reported in the selected time range, because each import or steward run is its own short-lived process. (The API process is long-lived, so its agent numbers count from when it started.)
+
+**Where to see each trace** (Grafana, left menu **Explore**, data source **Tempo**, then search by service name or use TraceQL):
+
+| What you ran | Service | Look for |
+|---|---|---|
+| An API request, or a question asked in the web app | `fx-explorer-api` | `GET /v1/...`; for `POST /v1/agent/ask` the `agent.run` span nests inside it, with one `agent.step` per model call and one `agent.tool` per tool call |
+| `python -m fx_explorer import ...` | `fx-explorer-importer` | `import.run` (attributes: status, fetched, inserted, updated, rejected) |
+| `python -m fx_explorer steward` | `fx-explorer-steward` | `agent.run` > `agent.step` > `agent.tool` (`coverage_summary`, `find_gaps`, `check_source`...), and an `import.run` inside a repair |
+| `python -m fx_explorer ask` / `chat` | `fx-explorer-analyst-cli` | the same agent spans |
+
+TraceQL example: `{ resource.service.name = "fx-explorer-steward" }`. Metrics are in the **Prometheus** data source under names starting `fx_` (for example `fx_agent_tool_errors_total`).
+
+**Privacy.** Telemetry holds **names and numbers only**: agent, model name, tool name, outcome, status codes, counts, durations, token counts. Never the user's question, tool inputs or results, report text, API keys, or exception messages (a failed span records only the exception's class name). URL query strings are removed from API spans, because the analyst's tool calls put question-derived text in them. Tests check all of this (`tests/test_telemetry.py`).
+
+**Settings:** `OTEL_ENABLED` (default 0), `OTEL_ENDPOINT` (default `http://localhost:4318`, OTLP over HTTP), `OTEL_METRIC_INTERVAL_SECONDS` (default 10). Short-lived commands flush their data when they finish. If the backend is not running nothing breaks: the data is simply dropped.
+
+**A gotcha worth knowing:** FastAPI 0.165 has OpenTelemetry built in and turns it on by itself when the packages are installed, but its log support fails with OpenTelemetry API 1.46. The app switches that built-in version off and uses the standard FastAPI instrumentation instead.
 
 ## Importing safely more than once (idempotency)
 
@@ -320,14 +567,21 @@ fx-explorer/
 ├── openapi.yaml          THE API contract (OpenAPI 3.1, the source of truth)
 ├── redocly.yaml          contract lint config
 ├── schemathesis.toml     contract-test settings (with reasons)
-├── src/fx_explorer/      importer, repositories, analytics, api/ (FastAPI)
+├── src/fx_explorer/      importer, repositories, analytics, api/ (FastAPI), agent/ (Ask your data), steward/ (data steward), mcp_server.py, telemetry.py
+├── evals/                agent eval set, expected answers (SQL), scorer, runner, results/; steward/ = planted-problem scenarios
+├── scripts/              daily-check.sh (import + steward, for cron or a systemd timer)
+├── grafana/              the Grafana dashboard and its provisioning (telemetry)
 ├── migrations/           Alembic database migrations (raw SQL)
 ├── tests/                unit and integration tests; tests/api/ = endpoint + contract tests
 ├── web/                  React app (built only from openapi.yaml)
 ├── docs/
 │   ├── api-design.md     API design guidelines
 │   ├── ui-design.md      UI/UX design (design system, wireframes, states)
-│   ├── decisions/        decision records (ADRs 0001–0007)
+│   ├── agent-design.md   how the analyst agent works (loop, tools, rules, confirmation)
+│   ├── steward-design.md how the data steward works (tools, trust boundary, reports)
+│   ├── scheduling.md     running the daily check with cron or a systemd timer
+│   ├── data-reports/     the steward's dated reports (EXAMPLE.md shows the format)
+│   ├── decisions/        decision records (ADRs 0001–0011)
 │   ├── frankfurter-notes.md  observed Frankfurter facts and data coverage
 │   ├── api.html          rendered contract docs
 │   └── samples/          saved real API responses
@@ -339,7 +593,7 @@ fx-explorer/
 
 ## Roadmap
 
-**Done:** importer with idempotent upserts (Week 1) · multi-year backfill · contract-first REST API with Problem Details, cursor pagination, long-range trends and idempotent alerts · web dashboard (rates explorer, pair detail with trend panel and comparison, alerts, dashboard) · contract tests with schemathesis.
+**Done:** importer with idempotent upserts (Week 1) · multi-year backfill · contract-first REST API with Problem Details, cursor pagination, long-range trends and idempotent alerts · web dashboard (rates explorer, pair detail with trend panel and comparison, alerts, dashboard) · contract tests with schemathesis · the "Ask your data" analyst agent (Week 3: tools, hand-written loop, CLI, API endpoints, web Ask page, eval harness) · the **data steward** agent on the same loop (internal tools, limited writes, dated reports, scheduling, planted-problem evals) · an **MCP server** exposing the analyst's tools to other agents · **OpenTelemetry** traces and metrics with a local Grafana dashboard.
 
 **Next:**
 
@@ -352,4 +606,10 @@ fx-explorer/
 - Count skipped self-pairs in the run summary, and store reject reasons in the database instead of only in the log.
 - Update `ARCHITECTURE.md`, which still describes the Week 1 importer only.
 - Run the tests, the contract lint, schemathesis and the web build automatically in CI.
-- Week 3: an agent that reads the API's trend numbers (never computing them itself).
+- **Steward evals and a first real steward run:** the harness (8 planted-problem scenarios) and the steward are built and tested with scripted models, but the real-model runs are waiting for OpenRouter free-tier quota (about 64 requests for the suite; the runner says what fits per day). Then: the analyst's prompt-improvement rounds.
+- **Live progress for the Ask page:** a streaming variant of `askAgent` (server-sent events), so the UI can show the agent's real steps (contract gap G6).
+- **Retention for agent data:** conversations and decided actions are never deleted yet; expire them (they contain users' questions).
+- Refusal fallbacks (a second model when the first declines) and prompt-cache tuning for the Anthropic provider.
+- MCP over Streamable HTTP (for remote or shared use, with authentication) if more than one person needs it; today it is stdio, single user.
+- Telemetry: alerts in Grafana (a failed import, a steward `needs human`), logs through OpenTelemetry, and propagating traces between the API and the agent's own HTTP tool calls.
+- Week 4: scheduled jobs that use the agent (for example a daily briefing as a plain workflow, not an agent).

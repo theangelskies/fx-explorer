@@ -100,3 +100,9 @@ def test_get_malformed_code_is_400(seeded, code):
     assert resp.status_code == 400
     assert resp.json()["errors"] == [
         {"field": "code", "message": "Must be a currency code of 3–4 uppercase letters, e.g. USD."}]
+
+
+def test_a_search_with_the_nul_character_is_a_400_not_a_500(client):
+    resp = client.get("/v1/currencies", params={"q": "a\u0000b"})
+    assert resp.status_code == 400 and resp.headers["content-type"] == "application/problem+json"
+    assert resp.json()["errors"] == [{"field": "q", "message": "Must not contain the NUL character (U+0000)."}]

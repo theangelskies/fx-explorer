@@ -1,0 +1,11 @@
+# Tells Grafana to load every dashboard JSON in this folder (mounted by docker-compose.yml).
+apiVersion: 1
+
+providers:
+  - name: fx-explorer
+    type: file
+    allowUiUpdates: true          # you may edit it in the UI; changes are not written back to the file
+    updateIntervalSeconds: 10     # re-read the folder every 10 seconds
+    options:
+      path: /var/lib/fx-explorer-dashboards
+      foldersFromFilesStructure: false
