@@ -3,6 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-12-04
 
+The architecture, diagrams and failure cases are in [../mcp-design.md](../mcp-design.md); this record keeps the reasoning.
+
 ## Context
 
 Other agents (Claude Code, Claude Desktop, ChatGPT and others) can use tools through the **Model Context Protocol (MCP)**. fx-explorer already has six well-described tools for its analyst agent ([ADR 0008](0008-tool-using-agent.md)), each backed by one endpoint of the API and checked against `openapi.yaml`. Exposing them over MCP lets other agents use the app's data without building a second integration.

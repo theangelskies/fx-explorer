@@ -448,7 +448,7 @@ uv run python evals/run.py --suite steward --label baseline
 
 ## MCP server (use fx-explorer from other agents)
 
-An [MCP](https://modelcontextprotocol.io) server lets other agents (Claude Code, Claude Desktop, ChatGPT and others) use this app's data. It exposes the **analyst's tools** (the same ones, checked against `openapi.yaml`): `get_pair_trend`, `list_rates`, `get_movers`, `list_currencies`, `list_alerts`, plus a two-step alert flow: `create_alert` only **proposes**, and `confirm_alert(action_id)` creates it (with the action id as the `Idempotency-Key`). Design: [ADR 0011](docs/decisions/0011-mcp-server.md). Code: [`src/fx_explorer/mcp_server.py`](src/fx_explorer/mcp_server.py).
+An [MCP](https://modelcontextprotocol.io) server lets other agents (Claude Code, Claude Desktop, ChatGPT and others) use this app's data. It exposes the **analyst's tools** (the same ones, checked against `openapi.yaml`): `get_pair_trend`, `list_rates`, `get_movers`, `list_currencies`, `list_alerts`, plus a two-step alert flow: `create_alert` only **proposes**, and `confirm_alert(action_id)` creates it (with the action id as the `Idempotency-Key`). Design: [`docs/mcp-design.md`](docs/mcp-design.md) · decision: [ADR 0011](docs/decisions/0011-mcp-server.md). Code: [`src/fx_explorer/mcp_server.py`](src/fx_explorer/mcp_server.py).
 
 **Connect it to Claude Code** (the API must be running, because the tools call it: `uv run uvicorn fx_explorer.api.app:app`):
 
@@ -579,6 +579,7 @@ fx-explorer/
 │   ├── ui-design.md      UI/UX design (design system, wireframes, states)
 │   ├── agent-design.md   how the analyst agent works (loop, tools, rules, confirmation)
 │   ├── steward-design.md how the data steward works (tools, trust boundary, reports)
+│   ├── mcp-design.md     how the MCP server works (path of a call, alert flow, trust boundaries)
 │   ├── scheduling.md     running the daily check with cron or a systemd timer
 │   ├── data-reports/     the steward's dated reports (EXAMPLE.md shows the format)
 │   ├── decisions/        decision records (ADRs 0001–0011)
