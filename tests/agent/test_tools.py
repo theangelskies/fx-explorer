@@ -303,6 +303,25 @@ def test_create_alert_only_creates_a_pending_action(api, tools):
     assert result.status is None and result.source is None
 
 
+def test_same_currency_alert_is_refused_like_any_other_bad_argument(api, tools):
+    result = tools.run("create_alert", {"base": "EUR", "quote": "EUR", "condition": "above", "threshold": "1.2"})
+    assert result.error_kind == INVALID_ARGUMENTS and result.pending_action is None
+    assert result.content.startswith("Invalid arguments for create_alert. quote: must be different from base.")
+    assert "Fix the arguments" in result.content and len(api.calls) == 0
+
+
+def test_schema_problems_are_reported_before_the_same_currency_rule(tools):
+    # Lower-case codes fail the schema first; the base != quote rule only ever sees valid codes.
+    result = tools.run("create_alert", {"base": "eur", "quote": "eur", "condition": "above", "threshold": "1.2"})
+    assert "base: 'eur' does not match" in result.content and "different from base" not in result.content
+
+
+def test_the_proposal_keeps_the_input_as_given_with_note_filled_in(tools):
+    action = tools.run("create_alert", {"base": "EUR", "quote": "USDT", "condition": "below",
+                                        "threshold": "0.95"}).pending_action
+    assert action.input == {"base": "EUR", "quote": "USDT", "condition": "below", "threshold": "0.95", "note": None}
+
+
 def test_each_pending_action_gets_its_own_id(tools):
     args = {"base": "EUR", "quote": "USD", "condition": "above", "threshold": "1.2"}
     assert tools.run("create_alert", args).pending_action.id != tools.run("create_alert", args).pending_action.id

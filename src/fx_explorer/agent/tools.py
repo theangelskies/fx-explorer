@@ -24,7 +24,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -395,10 +394,11 @@ class ToolBox:
 
     # -- the write tool: NO HTTP here, only a pending action
     def _create_alert(self, i: dict[str, Any]) -> ToolResult:
-        problems = validate_alert_input(i)
-        if problems:
-            return _error("Error: invalid alert, nothing was proposed. " + " ".join(problems), kind=INVALID_ARGUMENTS)
-        action = PendingAction(tool="create_alert", input=normalize_alert_input(i))
+        problems = alert_rule_problems(i)
+        if problems:  # same wording as a schema problem: to the model, one kind of mistake
+            return _error(f"Invalid arguments for create_alert. {' '.join(problems)} Fix the arguments and call it "
+                          "again. Nothing was proposed.", kind=INVALID_ARGUMENTS)
+        action = PendingAction(tool="create_alert", input=alert_payload(i))
         a = action.input
         text = (
             "NOT EXECUTED. No alert has been created. A pending action "
@@ -495,43 +495,17 @@ class ToolBox:
 # ------------------------------------------------------------------ alert input checks
 
 
-def validate_alert_input(i: dict[str, Any]) -> list[str]:
-    """Same rules as the contract's AlertCreate. Catching mistakes here lets the model fix
-    them now, instead of the user pressing Confirm and getting a 422."""
-    problems: list[str] = []
-    for key in ("base", "quote", "condition", "threshold"):
-        if not i.get(key):
-            problems.append(f"'{key}' is required.")
-    if problems:
-        return problems
-    base, quote = str(i["base"]).upper(), str(i["quote"]).upper()
-    if not re.fullmatch(CODE_PATTERN, base) or not re.fullmatch(CODE_PATTERN, quote):
-        problems.append("base and quote must be 3-4 letter currency codes.")
-    elif base == quote:
-        problems.append("quote must be different from base.")
-    if i["condition"] not in ("above", "below"):
-        problems.append("condition must be 'above' or 'below'.")
-    if not re.fullmatch(THRESHOLD_PATTERN, str(i["threshold"])):
-        problems.append(
-            "threshold must be a plain decimal greater than 0 with at most 10 decimals (e.g. \"1.20\")."
-        )
-    note = i.get("note")
-    if note is not None and (not isinstance(note, str) or len(note) > 200):
-        problems.append("note must be text of at most 200 characters.")
-    extra = set(i) - {"base", "quote", "condition", "threshold", "note"}
-    if extra:
-        problems.append(f"unknown fields: {', '.join(sorted(extra))}.")
-    return problems
+def alert_rule_problems(i: dict[str, Any]) -> list[str]:
+    """The AlertCreate rules a JSON Schema cannot express. Everything else (required fields, code and
+    threshold patterns, the condition enum, note length, unknown fields) is checked once, by the schema,
+    before this runs (ToolBox.run). Catching these here lets the model fix them now, instead of the user
+    pressing Confirm and getting a 422."""
+    return ["quote: must be different from base."] if i["base"] == i["quote"] else []
 
 
-def normalize_alert_input(i: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "base": str(i["base"]).upper(),
-        "quote": str(i["quote"]).upper(),
-        "condition": i["condition"],
-        "threshold": str(i["threshold"]),
-        "note": i.get("note"),
-    }
+def alert_payload(i: dict[str, Any]) -> dict[str, Any]:
+    """The POST /v1/alerts body, with every field present (note may be null). The input is already valid."""
+    return {k: i.get(k) for k in ("base", "quote", "condition", "threshold", "note")}
 
 
 # ------------------------------------------------------------------ helpers

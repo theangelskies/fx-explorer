@@ -262,6 +262,7 @@ PARITY_CASES = [
     ("list_currencies", {"has_rates": "yes"}),
     ("create_alert", {**CREATE, "threshold": 1.2}),
     ("create_alert", {**CREATE, "base": "usd"}),
+    ("create_alert", {**CREATE, "quote": "EUR"}),              # the one rule outside the schema: base != quote
 ]
 
 
