@@ -586,6 +586,7 @@ fx-explorer/
 │   ├── agent-design.md   how the analyst agent works (loop, tools, rules, confirmation)
 │   ├── steward-design.md how the data steward works (tools, trust boundary, reports)
 │   ├── mcp-design.md     how the MCP server works (path of a call, alert flow, trust boundaries)
+│   ├── error-handling.md how errors are handled in every layer (formats, retries, recovery, gaps)
 │   ├── scheduling.md     running the daily check with cron or a systemd timer
 │   ├── data-reports/     the steward's dated reports (EXAMPLE.md shows the format)
 │   ├── decisions/        decision records (ADRs 0001–0011)
