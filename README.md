@@ -476,7 +476,7 @@ Check it without an agent: `uv run pytest tests/test_mcp_server.py` (in-memory a
 
 ## Telemetry (OpenTelemetry to a local Grafana)
 
-Traces and metrics for the API, the importer and both agents, sent with [OpenTelemetry](https://opentelemetry.io) to a Grafana stack that runs in Docker on your machine. **Off by default.**
+Traces and metrics for the API, the importer, both agents and the MCP server, sent with [OpenTelemetry](https://opentelemetry.io) to a Grafana stack that runs in Docker on your machine. **Off by default.**
 
 **Turn it on**
 
@@ -500,8 +500,11 @@ Open **http://localhost:3001** (login `admin` / `admin`; port 3001 because 3000 
 | Runs by status | answered, max_steps, error, refused | `max_steps` or `error` |
 | Tool errors; tool calls | errors per tool, and how often each tool is used | one tool failing repeatedly |
 | Model latency p95; tokens | how slow the model is, how big the requests are | slow free models; token growth |
+| MCP: tool calls (by tool and outcome) | which tools other AI apps call, and how often they succeed | `invalid` (the AI sends bad arguments), `tool_error`, an `unknown` tool |
+| MCP: tool duration p95 | how long each MCP tool takes to run | one slow tool |
+| MCP: alert outcomes | proposed, confirmed, declined, dismissed, refused or failed alerts | many `declined` (the AI proposes alerts you do not want); `refused_no_client` |
 
-The import and agent panels add up the final value of every process that reported in the selected time range, because each import or steward run is its own short-lived process. (The API process is long-lived, so its agent numbers count from when it started.)
+The import and agent panels add up the final value of every process that reported in the selected time range, because each import or steward run is its own short-lived process. (The API and MCP processes are long-lived, so their numbers count from when they started.)
 
 **Where to see each trace** (Grafana, left menu **Explore**, data source **Tempo**, then search by service name or use TraceQL):
 
@@ -511,8 +514,11 @@ The import and agent panels add up the final value of every process that reporte
 | `python -m fx_explorer import ...` | `fx-explorer-importer` | `import.run` (attributes: status, fetched, inserted, updated, rejected) |
 | `python -m fx_explorer steward` | `fx-explorer-steward` | `agent.run` > `agent.step` > `agent.tool` (`coverage_summary`, `find_gaps`, `check_source`...), and an `import.run` inside a repair |
 | `python -m fx_explorer ask` / `chat` | `fx-explorer-analyst-cli` | the same agent spans |
+| The MCP server (used from Claude Code and others) | `fx-explorer-mcp` | one `mcp.tool` span per call (attributes: tool, outcome) |
 
 TraceQL example: `{ resource.service.name = "fx-explorer-steward" }`. Metrics are in the **Prometheus** data source under names starting `fx_` (for example `fx_agent_tool_errors_total`).
+
+**The MCP server.** Claude Code starts it, so it reads `.env` like everything else: put `OTEL_ENABLED=1` there (or register it with `claude mcp add -e OTEL_ENABLED=1 fx-explorer -- ...`), then start a new Claude Code session. Its calls reach the API as ordinary requests too, but they cannot be told apart from web app calls there, so use the `fx-explorer-mcp` service and the MCP row of the dashboard. The tool name label only ever holds one of our own tool names (a name a client makes up is counted as `unknown`).
 
 **Privacy.** Telemetry holds **names and numbers only**: agent, model name, tool name, outcome, status codes, counts, durations, token counts. Never the user's question, tool inputs or results, report text, API keys, or exception messages (a failed span records only the exception's class name). URL query strings are removed from API spans, because the analyst's tool calls put question-derived text in them. Tests check all of this (`tests/test_telemetry.py`).
 

@@ -1,4 +1,4 @@
-"""OpenTelemetry: traces and metrics for the API, the importer and both agents.
+"""OpenTelemetry: traces and metrics for the API, the importer, both agents and the MCP server.
 
 Off by default (OTEL_ENABLED=0). When it is off every call here is a no-op, so tests and normal use
 are unaffected. When it is on (OTEL_ENABLED=1) spans and metrics go over OTLP/HTTP to a collector,
@@ -49,6 +49,9 @@ class Telemetry:
     import_runs: Any
     import_duration: Any
     import_rows: Any
+    mcp_tool_calls: Any
+    mcp_tool_duration: Any
+    mcp_alert_outcomes: Any
     enabled: bool = False
 
     # -- spans
@@ -84,6 +87,20 @@ class Telemetry:
         self.agent_runs.add(1, {"agent": agent, "status": status})
         self.agent_steps.record(steps, {"agent": agent})
 
+    # -- MCP server (a long-lived process: it exports every few seconds while it runs)
+    def mcp_tool_call(self, tool: str, outcome: str, seconds: float | None = None) -> None:
+        """One MCP tool call. `tool` must be one of OUR tool names (the caller maps anything a client made up
+        to "unknown"). Outcomes: ok, tool_error, invalid, unknown, input_required. `seconds` is the time the tool
+        itself took, not the time a person took to answer a question."""
+        self.mcp_tool_calls.add(1, {"tool": tool, "outcome": outcome})
+        if seconds is not None:
+            self.mcp_tool_duration.record(seconds, {"tool": tool})
+
+    def mcp_alert(self, outcome: str) -> None:
+        """What became of an alert: proposed, confirmed, declined, dismissed, refused_no_client,
+        question_failed, create_failed."""
+        self.mcp_alert_outcomes.add(1, {"outcome": outcome})
+
     # -- importer
     def import_finished(self, status: str, seconds: float, inserted: int = 0, updated: int = 0,
                         unchanged: int = 0, rejected: int = 0) -> None:
@@ -109,6 +126,10 @@ def _instruments(meter: Any, tracer: Tracer, enabled: bool) -> Telemetry:
         import_duration=meter.create_histogram("fx.import.duration", unit="s", description="Duration of one import run",
                                                explicit_bucket_boundaries_advisory=SECONDS_BUCKETS),
         import_rows=meter.create_counter("fx.import.rows", unit="{row}", description="Rows handled by imports, by outcome"),
+        mcp_tool_calls=meter.create_counter("fx.mcp.tool_calls", unit="{call}", description="MCP tool calls, by tool and outcome"),
+        mcp_tool_duration=meter.create_histogram("fx.mcp.tool_duration", unit="s", description="Time an MCP tool took to run",
+                                                 explicit_bucket_boundaries_advisory=SECONDS_BUCKETS),
+        mcp_alert_outcomes=meter.create_counter("fx.mcp.alert_outcomes", unit="{alert}", description="What became of alerts proposed over MCP"),
         enabled=enabled,
     )
 

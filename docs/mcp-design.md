@@ -140,7 +140,22 @@ Tool results and descriptions are treated as data. The server instructions tell 
 - **Human gate** (each run in both protocol styles): accept, decline, dismiss, a failing question, a client that cannot ask, the opt-out, no second question after creation, no question for an unknown id.
 - **Real stdio:** the real server as a subprocess, with stdout kept clean and the human question travelling over the pipe. The human answers "no" there, so the test never creates an alert, even if a real API is running.
 
-## 11. Connecting it
+## 11. Telemetry
+
+Off by default; on with `OTEL_ENABLED=1` (the server reads `.env`, then a new client session picks it up). Service name `fx-explorer-mcp`. What is recorded, all names and numbers:
+
+| Signal | Labels | Answers |
+|---|---|---|
+| Span `mcp.tool` | `tool`, `outcome` | what one call did and how long it took |
+| `fx.mcp.tool_calls` | `tool`, `outcome` (`ok`, `tool_error`, `invalid`, `unknown`, `input_required`) | which tools are used, and how often the AI sends bad arguments |
+| `fx.mcp.tool_duration` | `tool` | how long a tool took to run (not the time a person took to answer the question) |
+| `fx.mcp.alert_outcomes` | `outcome` (`proposed`, `confirmed`, `declined`, `dismissed`, `refused_no_client`, `question_failed`, `create_failed`) | what became of proposed alerts |
+
+**Never recorded:** arguments, results, alert values, notes, action ids, error text, or a tool name a client made up (that is counted as `tool="unknown"`, so a client cannot fill the dashboard with labels). Tests check this. The Grafana dashboard has an "MCP server" row with three panels. The server is long-lived, so its numbers count from when it last started. Every telemetry call is a no-op when telemetry is off, and `main()` flushes what is still waiting when the client closes the server.
+
+With the newest protocol one `confirm_alert` shows up as two calls: `input_required` (the question was handed to the client) and then the real outcome.
+
+## 12. Connecting it
 
 ```bash
 claude mcp add fx-explorer -- uv --directory /home/angie/projects/fx-explorer run python -m fx_explorer.mcp_server
@@ -149,8 +164,8 @@ claude mcp list     # fx-explorer should show as connected (inside Claude Code: 
 
 `uv --directory ...` starts the server in the project folder so it finds `.env`. The API must be running for the tools to return data.
 
-## 12. Not built, on purpose
+## 13. Not built, on purpose
 
 - **MCP over HTTP** (for remote or shared use): needs authentication; stdio is simpler and safer for one user.
-- **Telemetry for the server itself:** its calls already show up as requests in the API's dashboard, but without telling them apart from web app calls. Per-tool and alert-outcome metrics are a small addition if the server is ever shared.
+- **One trace from the MCP call down to the API request:** the server's HTTP calls do not carry the trace context yet, so the `mcp.tool` span and the API's span are separate traces. Adding it means passing the context in a request header.
 - **Persistent proposals:** a restart losing them costs one repeated proposal; a database table would cost more than it saves.

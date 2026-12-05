@@ -19,7 +19,11 @@ Two things are specific to MCP:
     A client that cannot show the question gets a refusal (MCP_REQUIRE_HUMAN_CONFIRMATION=0 turns the
     question off, leaving the client's tool-approval prompt as the only guard). See the ADR.
 
-stdout is the protocol channel: this module never prints to it (logs go to stderr)."""
+stdout is the protocol channel: this module never prints to it (logs go to stderr).
+
+Telemetry (OTEL_ENABLED=1, see telemetry.py): per call, a span "mcp.tool" and counts and durations by
+tool name and outcome, plus what became of each alert. Names and numbers only: never the arguments,
+the results, the alert's values or its action id."""
 
 from __future__ import annotations
 
@@ -38,6 +42,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from mcp_types.version import is_version_at_least
 
+from fx_explorer import telemetry
 from fx_explorer.agent.tools import TOOL_DEFINITIONS, PendingAction, ToolBox, ToolResult
 from fx_explorer.config import get_settings
 
@@ -158,6 +163,12 @@ ELICITATION = types.ClientCapabilities(elicitation=types.ElicitationCapability()
 MODERN_PROTOCOL = "2026-07-28"  # from this version a server cannot ask mid-call; it returns "input required" and the client retries
 
 
+def _outcome(reply: types.CallToolResult | types.InputRequiredResult) -> str:
+    if isinstance(reply, types.InputRequiredResult):
+        return "input_required"  # the question was handed to the client; the call will come again with the answer
+    return "tool_error" if reply.is_error else "ok"
+
+
 def _validation_message(name: str, errors: list[jsonschema.ValidationError]) -> str:
     lines = []
     for e in errors[:5]:
@@ -182,18 +193,33 @@ class FxMcpServer:
         return types.ListToolsResult(tools=list(self._tools.values()))
 
     async def call_tool(self, ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult | types.InputRequiredResult:
-        name, args = params.name, params.arguments or {}
+        tel = telemetry.current()
+        name = params.name
         if name not in self._tools:
+            tel.mcp_tool_call("unknown", "unknown")  # never the client's own string: it could be anything
             return _reply(f"Unknown tool '{name}'. Available tools: {', '.join(self._tools)}.", is_error=True)
+        with tel.span("mcp.tool", tool=name) as span:
+            reply, outcome, seconds = await self._dispatch(ctx, params)
+            span.set_attribute("outcome", outcome)
+        tel.mcp_tool_call(name, outcome, seconds)
+        return reply
+
+    async def _dispatch(
+        self, ctx: Any, params: types.CallToolRequestParams,
+    ) -> tuple[types.CallToolResult | types.InputRequiredResult, str, float | None]:
+        """Returns (the reply, its outcome for telemetry, seconds the tool itself took or None)."""
+        name, args = params.name, params.arguments or {}
         errors = sorted(self._validators[name].iter_errors(args), key=lambda e: list(e.absolute_path))
         if errors:  # nothing is sent to the API for a bad call
-            return _reply(_validation_message(name, errors), is_error=True)
+            return _reply(_validation_message(name, errors), is_error=True), "invalid", None
         if name == "confirm_alert":
             refusal = await self._ask_the_human(ctx, params, args["action_id"])
             if refusal is not None:  # unknown id, no answer, or the user said no: nothing is created
-                return refusal
+                return refusal, _outcome(refusal), None
         # The tools are synchronous (they use httpx), so run them in a worker thread: the server stays responsive.
-        return await anyio.to_thread.run_sync(self._run, name, args)
+        started = time.monotonic()
+        result = await anyio.to_thread.run_sync(self._run, name, args)
+        return result, _outcome(result), time.monotonic() - started
 
     # -- the human gate for confirm_alert
     async def _ask_the_human(
@@ -213,6 +239,7 @@ class FxMcpServer:
             return None
         session = ctx.session
         if not session.check_client_capability(ELICITATION):
+            telemetry.current().mcp_alert("refused_no_client")
             return _reply(
                 "This client cannot show fx-explorer's yes/no question, so the alert was NOT created (no alert is "
                 "ever created without the user's own answer). Tell the user. They can create the alert in the web "
@@ -231,11 +258,13 @@ class FxMcpServer:
                 answer = await session.elicit_form(question, CONFIRM_FORM)
             except Exception:  # the client failed or went away: treat as "no"
                 logger.warning("the confirmation question failed", exc_info=True)
+                telemetry.current().mcp_alert("question_failed")
                 return _reply("The user could not be asked, so the alert was NOT created. Tell the user; "
                               "you may propose it again later if they ask.", True)
         if answer.action == "accept":
             return None
         self._pending.discard(action_id)  # a "no" is final: the same proposal cannot be confirmed later
+        telemetry.current().mcp_alert("declined" if answer.action == "decline" else "dismissed")
         what = "declined" if answer.action == "decline" else "dismissed the question for"
         return _reply(f"The user {what} this alert. It was NOT created. Do not propose it again unless the "
                       "user asks you to.", True)
@@ -263,6 +292,7 @@ class FxMcpServer:
         action = result.pending_action
         if not self._pending.add(action):
             return _reply(f"Too many proposals are waiting ({MAX_PENDING}). Confirm the ones the user wants, or wait for them to expire.", True)
+        telemetry.current().mcp_alert("proposed")
         return _reply(json.dumps({
             "status": "proposed_not_created",
             "action_id": action.id,
@@ -281,7 +311,9 @@ class FxMcpServer:
             return _reply(done_text + "\n(This alert was already created; nothing new was made.)")
         result = self._toolbox.confirm(action)  # POST /v1/alerts with Idempotency-Key = action id
         if result.is_error:
+            telemetry.current().mcp_alert("create_failed")
             return _reply(result.content + " The alert was NOT created; the proposal is still pending, so you can try again.", True)
+        telemetry.current().mcp_alert("confirmed")
         text = f"{result.source}\n{result.content}"
         self._pending.remember_result(action_id, text)
         return _reply(text)
@@ -315,7 +347,11 @@ async def serve() -> None:
 def main() -> None:
     # stdout is the protocol: send every log line to stderr.
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
-    anyio.run(serve)
+    telemetry.setup_from_settings("fx-explorer-mcp", get_settings())  # no-op unless OTEL_ENABLED=1
+    try:
+        anyio.run(serve)
+    finally:
+        telemetry.shutdown()  # send what is still waiting when the client closes us
 
 
 if __name__ == "__main__":

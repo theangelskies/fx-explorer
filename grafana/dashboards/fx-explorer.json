@@ -6,7 +6,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "editable": true,
   "refresh": "30s",
   "time": {
@@ -646,6 +646,169 @@
           },
           "expr": "sum by (agent, tool) (last_over_time(fx_agent_tool_calls_total[$__range]))",
           "legendFormat": "{{agent}} {{tool}}",
+          "refId": "A",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "type": "row",
+      "title": "MCP server (tools used by other AI apps, such as Claude Code)",
+      "collapsed": false,
+      "id": 16,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 35
+      },
+      "panels": []
+    },
+    {
+      "type": "bargauge",
+      "title": "Tool calls (by tool and outcome)",
+      "description": "How often each tool is called. ok = worked; tool_error = the tool or API returned an error; invalid = the AI sent bad arguments (nothing reached the API); unknown = a tool name we do not have; input_required = the question to the person was handed to a newer client. The MCP server runs for as long as the AI app keeps it open, so these numbers count from when it last started. Names and counts only: never the arguments, the results or the alert values. Start it with OTEL_ENABLED=1 (see the README).",
+      "id": 17,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 36
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (tool, outcome) (last_over_time(fx_mcp_tool_calls_total[$__range]))",
+          "legendFormat": "{{tool}} {{outcome}}",
+          "refId": "A",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "type": "bargauge",
+      "title": "Tool duration p95 (seconds, by tool)",
+      "description": "How long each tool took to run (the slowest 5%). Does not include the time a person took to answer a question. The MCP server runs for as long as the AI app keeps it open, so these numbers count from when it last started. Names and counts only: never the arguments, the results or the alert values. Start it with OTEL_ENABLED=1 (see the README).",
+      "id": 18,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 36
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, tool) (last_over_time(fx_mcp_tool_duration_seconds_bucket[$__range])))",
+          "legendFormat": "{{tool}}",
+          "refId": "A",
+          "editorMode": "code",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "palette-classic"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "type": "bargauge",
+      "title": "Alert outcomes",
+      "description": "What became of alerts proposed over MCP. proposed then confirmed is the happy path. declined or dismissed = the person said no. refused_no_client = the client cannot show the question. question_failed / create_failed = something went wrong and nothing was created. The MCP server runs for as long as the AI app keeps it open, so these numbers count from when it last started. Names and counts only: never the arguments, the results or the alert values. Start it with OTEL_ENABLED=1 (see the README).",
+      "id": 19,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 36
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (outcome) (last_over_time(fx_mcp_alert_outcomes_total[$__range]))",
+          "legendFormat": "{{outcome}}",
           "refId": "A",
           "editorMode": "code",
           "instant": true,

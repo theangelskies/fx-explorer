@@ -291,3 +291,77 @@ def test_the_command_line_flushes_telemetry_even_when_the_command_fails(monkeypa
     with pytest.raises(RuntimeError):
         cli.main(["steward", "--dry-run"])
     assert calls == [("setup", "fx-explorer-steward"), ("shutdown",)]
+
+
+# ------------------------------------------------------------------ the MCP server
+
+
+from tests.test_mcp_server import CREATE, Human, session  # noqa: E402  (helpers for the MCP tests below)
+
+
+def mcp_calls(otel, *calls, human=None):
+    """Make MCP tool calls against an in-memory server (API faked), with telemetry on. Returns the results."""
+    async def fn(client, api):
+        return [await client.call_tool(name, args) for name, args in calls]
+
+    return session(fn, human=human)
+
+
+def test_an_mcp_tool_call_is_a_span_a_count_and_a_duration(otel):
+    mcp_calls(otel, ("list_currencies", {}))
+    span = next(s for s in otel.spans.get_finished_spans() if s.name == "mcp.tool")
+    assert span.attributes["tool"] == "list_currencies" and span.attributes["outcome"] == "ok"
+    m = otel.metrics()
+    assert points(m, "fx.mcp.tool_calls")[(("outcome", "ok"), ("tool", "list_currencies"))].value == 1
+    assert points(m, "fx.mcp.tool_duration")[(("tool", "list_currencies"),)].count == 1
+
+
+def test_bad_arguments_and_unknown_tools_are_counted_without_the_clients_own_text(otel):
+    mcp_calls(otel, ("list_rates", {"base": "eur"}), ("SECRET-TOOL-NAME-12345", {}))
+    calls = points(otel.metrics(), "fx.mcp.tool_calls")
+    assert calls[(("outcome", "invalid"), ("tool", "list_rates"))].value == 1
+    assert calls[(("outcome", "unknown"), ("tool", "unknown"))].value == 1     # never the made-up name
+    assert "fx.mcp.tool_duration" not in otel.metrics()                         # no work was done, so no duration
+
+
+def test_alert_outcomes_are_counted_for_a_yes_and_for_a_no(otel):
+
+    for answer in ("accept", "decline"):
+        async def fn(client, api, answer=answer):
+            action_id = json.loads((await client.call_tool("create_alert", CREATE)).content[0].text)["action_id"]
+            await client.call_tool("confirm_alert", {"action_id": action_id})
+
+        session(fn, human=Human(answer))
+    outcomes = {dict(k)["outcome"]: p.value for k, p in points(otel.metrics(), "fx.mcp.alert_outcomes").items()}
+    assert outcomes == {"proposed": 2, "confirmed": 1, "declined": 1}
+
+
+def test_no_alert_values_ids_or_notes_reach_mcp_telemetry(otel):
+
+    async def fn(client, api):
+        proposal = json.loads((await client.call_tool("create_alert", {**CREATE, "note": "SECRET-NOTE-private-salary"})).content[0].text)
+        await client.call_tool("confirm_alert", {"action_id": proposal["action_id"]})
+        return proposal["action_id"]
+
+    action_id = session(fn, human=Human("accept"))
+    seen = []
+    for span in otel.spans.get_finished_spans():
+        seen += [str(v) for v in span.attributes.values()] + [span.name, str(span.status.description or "")]
+    for name, pts in otel.metrics().items():
+        for p in pts:
+            seen += [str(v) for v in p.attributes.values()]
+    blob = " ".join(seen)
+    for secret in ("SECRET-NOTE", action_id, "1.20", "USD"):
+        assert secret not in blob
+
+
+def test_the_mcp_server_starts_and_flushes_telemetry_even_if_it_crashes(monkeypatch):
+    from fx_explorer import mcp_server
+
+    calls = []
+    monkeypatch.setattr(telemetry, "setup_from_settings", lambda service, settings: calls.append(("setup", service)))
+    monkeypatch.setattr(telemetry, "shutdown", lambda: calls.append(("shutdown",)))
+    monkeypatch.setattr(mcp_server.anyio, "run", lambda fn: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        mcp_server.main()
+    assert calls == [("setup", "fx-explorer-mcp"), ("shutdown",)]
