@@ -33,9 +33,10 @@ The server does not define its own tools. It reuses the analyst's, so the Ask pa
 |---|---|
 | Names, descriptions, input schemas | `TOOL_DEFINITIONS` in `agent/tools.py` (checked against `openapi.yaml` by a test) |
 | Running a tool | the analyst's `ToolBox`, which makes the HTTP call |
+| Checking the input | `make_validator` and `invalid_arguments_message` in `agent/tools.py` |
 | Pending alerts | the analyst's `PendingAction` |
 
-What is specific to MCP: schema validation, the extra `confirm_alert` tool, the human question, and a re-worded `create_alert` description (the analyst's says "the app confirms"; here the second step is a tool).
+Also shared: the input check. `ToolBox.run` validates every call against the strict schema (unknown arguments refused) with the same function the server uses, so a bad call gets the same message from the analyst and over MCP. What is specific to MCP: the extra `confirm_alert` tool, the human question, and a re-worded `create_alert` description (the analyst's says "the app confirms"; here the second step is a tool).
 
 ## 4. The seven tools
 
@@ -120,6 +121,7 @@ Tool results and descriptions are treated as data. The server instructions tell 
 | Question fails (client error) | Nothing created (fails closed) |
 | API error while creating | Tool error; the proposal stays pending, so confirming again is safe |
 | Too many waiting proposals (20) | Tool error asking to confirm or wait |
+| API answers 200 with an unexpected body | Tool error saying it is fx-explorer's problem, not the arguments (`error_kind` `bad_response`) |
 | Bug in the server | Logged to stderr; short safe message; the server keeps running |
 
 **Opt-out:** `MCP_REQUIRE_HUMAN_CONFIRMATION=0` skips the question for a client that cannot show it. Then the client's own tool-approval prompt is the only guard, so keep `confirm_alert` on "ask" there. The default is on.
