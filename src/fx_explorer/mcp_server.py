@@ -10,7 +10,8 @@ be running (the tools call it). See docs/decisions/0011-mcp-server.md.
 Two things are specific to MCP:
 
   * Input validation. The SDK does not check arguments against a tool's schema, so we do, with the
-    very schema we advertise. A bad argument becomes a clear tool error the calling model can fix.
+    very schema we advertise and the same check the analyst's ToolBox uses (agent/tools.py), so a tool
+    behaves the same in both. A bad argument becomes a clear tool error the calling model can fix.
   * Two-step alerts. `create_alert` only PROPOSES (it returns an action id). `confirm_alert(action_id)`
     creates the alert, using the action id as the Idempotency-Key. Unlike the in-app analyst (where a
     human clicks a button outside the model), the calling model could call both in a row. So before
@@ -27,7 +28,6 @@ the results, the alert's values or its action id."""
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import sys
@@ -36,14 +36,16 @@ from collections.abc import Callable
 from typing import Any
 
 import anyio
-import jsonschema
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from mcp_types.version import is_version_at_least
 
 from fx_explorer import telemetry
-from fx_explorer.agent.tools import TOOL_DEFINITIONS, PendingAction, ToolBox, ToolResult
+from fx_explorer.agent.tools import (
+    TOOL_DEFINITIONS, UNREACHABLE, PendingAction, ToolBox, ToolResult, invalid_arguments_message, make_validator,
+    strict_schema,
+)
 from fx_explorer.config import get_settings
 
 logger = logging.getLogger("fx_explorer.mcp")
@@ -90,9 +92,8 @@ READ_ONLY = types.ToolAnnotations(read_only_hint=True, destructive_hint=False, i
 
 
 def _tool(name: str, description: str, schema: dict[str, Any], annotations: types.ToolAnnotations) -> types.Tool:
-    schema = copy.deepcopy(schema)
-    schema["additionalProperties"] = False  # unknown arguments are an error, not silently ignored
-    return types.Tool(name=name, description=description, input_schema=schema, annotations=annotations)
+    # strict: unknown arguments are an error, not silently ignored (the same schema the ToolBox checks)
+    return types.Tool(name=name, description=description, input_schema=strict_schema(schema), annotations=annotations)
 
 
 def build_tools() -> list[types.Tool]:
@@ -169,14 +170,6 @@ def _outcome(reply: types.CallToolResult | types.InputRequiredResult) -> str:
     return "tool_error" if reply.is_error else "ok"
 
 
-def _validation_message(name: str, errors: list[jsonschema.ValidationError]) -> str:
-    lines = []
-    for e in errors[:5]:
-        where = ".".join(str(p) for p in e.absolute_path) or "(arguments)"
-        lines.append(f"{where}: {e.message}")
-    return f"Invalid arguments for {name}. " + " ".join(lines) + " Fix the arguments and call it again."
-
-
 class FxMcpServer:
     """The server's brain: it knows the tools, validates input, runs tools, and holds pending alerts."""
 
@@ -185,8 +178,7 @@ class FxMcpServer:
         self._pending = pending or PendingStore()
         self._require_human = require_human
         self._tools = {t.name: t for t in build_tools()}
-        self._validators = {n: jsonschema.Draft202012Validator(t.input_schema, format_checker=jsonschema.FormatChecker())
-                            for n, t in self._tools.items()}
+        self._validators = {n: make_validator(t.input_schema) for n, t in self._tools.items()}
 
     # -- the two MCP handlers
     async def list_tools(self, ctx: Any, params: Any) -> types.ListToolsResult:
@@ -209,9 +201,11 @@ class FxMcpServer:
     ) -> tuple[types.CallToolResult | types.InputRequiredResult, str, float | None]:
         """Returns (the reply, its outcome for telemetry, seconds the tool itself took or None)."""
         name, args = params.name, params.arguments or {}
-        errors = sorted(self._validators[name].iter_errors(args), key=lambda e: list(e.absolute_path))
-        if errors:  # nothing is sent to the API for a bad call
-            return _reply(_validation_message(name, errors), is_error=True), "invalid", None
+        # Checked here too (the ToolBox would also refuse): it covers confirm_alert, gives telemetry its
+        # "invalid" outcome, and saves a worker thread. Nothing is sent to the API for a bad call.
+        problem = invalid_arguments_message(name, self._validators[name], args)
+        if problem:
+            return _reply(problem, is_error=True), "invalid", None
         if name == "confirm_alert":
             refusal = await self._ask_the_human(ctx, params, args["action_id"])
             if refusal is not None:  # unknown id, no answer, or the user said no: nothing is created
@@ -281,7 +275,7 @@ class FxMcpServer:
             logger.exception("tool %s failed", name)
             return _reply(f"The tool '{name}' failed unexpectedly. Try again; if it keeps failing, check the server log.", True)
         text = _text(result)
-        if result.is_error and "could not reach the API" in result.content:
+        if result.error_kind == UNREACHABLE:
             text += f" fx-explorer's API is not running. Start it with: uv run uvicorn fx_explorer.api.app:app (it should listen at {get_settings().agent_api_base_url})."
         return _reply(text, result.is_error)
 

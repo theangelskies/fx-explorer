@@ -6,7 +6,9 @@ import httpx
 import pytest
 import respx
 
-from fx_explorer.agent.tools import MAX_ROWS_TO_MODEL, ToolBox
+from fx_explorer.agent.tools import (
+    API_ERROR, BAD_RESPONSE, INVALID_ARGUMENTS, MAX_ROWS_TO_MODEL, TIMEOUT, UNKNOWN_TOOL, UNREACHABLE, ToolBox,
+)
 
 API = "http://api.test"
 
@@ -58,7 +60,7 @@ PAIR = {
 
 def test_get_pair_trend_request(api, tools):
     route = api.get("/v1/pairs/EUR/NGN").respond(200, json=PAIR)
-    result = tools.run("get_pair_trend", {"base": "eur", "quote": "NGN", "window": "3y"})
+    result = tools.run("get_pair_trend", {"base": "EUR", "quote": "NGN", "window": "3y"})
     assert dict(last_request(route).url.params) == {"window": "3y"}
     assert result.source == "GET /v1/pairs/EUR/NGN?window=3y"
     assert result.status == 200 and not result.is_error
@@ -75,7 +77,7 @@ def test_list_rates_request(api, tools):
     route = api.get("/v1/rates").respond(200, json={"data": [], "page": {"limit": 5, "next_cursor": None}})
     result = tools.run(
         "list_rates",
-        {"base": "EUR", "quotes": ["usd", "GBP"], "from": "2025-03-14", "to": "2025-03-14", "limit": 5},
+        {"base": "EUR", "quotes": ["USD", "GBP"], "from": "2025-03-14", "to": "2025-03-14", "limit": 5},
     )
     assert dict(last_request(route).url.params) == {
         "base": "EUR", "quotes": "USD,GBP", "from": "2025-03-14", "to": "2025-03-14", "limit": "5",
@@ -89,10 +91,32 @@ def test_list_rates_defaults_to_eur_and_30_rows(api, tools):
     assert dict(last_request(route).url.params) == {"base": "EUR", "limit": "30"}
 
 
-def test_list_rates_accepts_quotes_as_a_comma_string(api, tools):
-    route = api.get("/v1/rates").respond(200, json={"data": [], "page": {"limit": 30, "next_cursor": None}})
-    tools.run("list_rates", {"quotes": "USD, GBP"})
-    assert last_request(route).url.params["quotes"] == "USD,GBP"
+# ------------------------------------------------------------------ input checks (the same as over MCP)
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "message"),
+    [
+        ("get_pair_trend", {"base": "eur", "quote": "NGN"}, "base: 'eur' does not match"),   # no silent upper-casing
+        ("get_pair_trend", {"base": "EUR"}, "'quote' is a required property"),
+        ("list_rates", {"quotes": "USD,GBP"}, "quotes: 'USD,GBP' is not of type 'array'"),  # no silent splitting
+        ("list_rates", {"limit": "5"}, "limit: '5' is not of type 'integer'"),
+        ("list_rates", {"from": "yesterday"}, "from: 'yesterday' is not a 'date'"),
+        ("get_movers", {"colour": "red"}, "Additional properties are not allowed"),         # unknown argument
+        ("list_currencies", {"has_rates": "yes"}, "has_rates: 'yes' is not of type 'boolean'"),
+    ],
+)
+def test_bad_arguments_are_refused_before_any_request(api, tools, tool, args, message):
+    result = tools.run(tool, args)
+    assert result.is_error and result.error_kind == INVALID_ARGUMENTS
+    assert message in result.content and "Fix the arguments" in result.content
+    assert len(api.calls) == 0
+
+
+def test_input_that_is_not_an_object_is_refused(api, tools):
+    result = tools.run("get_movers", ["EUR"])
+    assert result.error_kind == INVALID_ARGUMENTS and "is not of type 'object'" in result.content
+    assert len(api.calls) == 0
 
 
 def test_get_movers_request(api, tools):
@@ -217,7 +241,7 @@ def test_alerts_result(api, tools):
 def test_problem_responses_become_error_results(api, tools, response, expected):
     api.get("/v1/pairs/EUR/XYZ").mock(return_value=response)
     result = tools.run("get_pair_trend", {"base": "EUR", "quote": "XYZ"})
-    assert result.is_error and result.status == response.status_code
+    assert result.is_error and result.status == response.status_code and result.error_kind == API_ERROR
     assert result.content.startswith(expected)
     assert result.source == "GET /v1/pairs/EUR/XYZ"
 
@@ -225,18 +249,42 @@ def test_problem_responses_become_error_results(api, tools, response, expected):
 def test_timeout_becomes_an_error_result(api, tools):
     api.get("/v1/movers").mock(side_effect=httpx.ReadTimeout("slow"))
     result = tools.run("get_movers", {})
-    assert result.is_error and "did not answer in time" in result.content
+    assert result.is_error and "did not answer in time" in result.content and result.error_kind == TIMEOUT
 
 
 def test_connection_failure_becomes_an_error_result(api, tools):
     api.get("/v1/movers").mock(side_effect=httpx.ConnectError("refused"))
     result = tools.run("get_movers", {})
-    assert result.is_error and "could not reach the API" in result.content
+    assert result.is_error and "could not reach the API" in result.content and result.error_kind == UNREACHABLE
 
 
-def test_unknown_tool_and_missing_argument_are_errors_not_exceptions(tools):
-    assert "unknown tool" in tools.run("drop_database", {}).content
-    assert "missing required argument 'quote'" in tools.run("get_pair_trend", {"base": "EUR"}).content
+def test_unknown_tool_is_an_error_not_an_exception(tools):
+    result = tools.run("drop_database", {})
+    assert "unknown tool" in result.content and result.error_kind == UNKNOWN_TOOL
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"data": [{"date": "2025-03-14", "quote": "USD", "rate": "1.0858"}], "page": {"next_cursor": None}},  # field renamed
+        {"rates": []},                                                                                     # wrong shape
+        [1, 2, 3],                                                                                         # not an object
+    ],
+)
+def test_an_unexpected_api_answer_is_not_blamed_on_the_arguments(api, tools, body):
+    # Before: a KeyError from reading the API's answer was reported as "missing required argument
+    # 'rate_date'", so the model would start changing arguments that were fine.
+    api.get("/v1/rates").respond(200, json=body)
+    result = tools.run("list_rates", {"from": "2025-03-14", "to": "2025-03-14"})
+    assert result.is_error and result.error_kind == BAD_RESPONSE and result.status == 200
+    assert "not in your arguments" in result.content and "argument '" not in result.content
+    assert result.source.startswith("GET /v1/rates")
+
+
+def test_an_answer_that_is_not_json_is_a_bad_response(api, tools):
+    api.get("/v1/movers").respond(200, text="<html>proxy page</html>")
+    result = tools.run("get_movers", {})
+    assert result.is_error and result.error_kind == BAD_RESPONSE
 
 
 # ------------------------------------------------------------------ create_alert never calls the API
@@ -245,7 +293,7 @@ def test_unknown_tool_and_missing_argument_are_errors_not_exceptions(tools):
 def test_create_alert_only_creates_a_pending_action(api, tools):
     result = tools.run(
         "create_alert",
-        {"base": "eur", "quote": "USD", "condition": "above", "threshold": "1.20", "note": "trip"},
+        {"base": "EUR", "quote": "USD", "condition": "above", "threshold": "1.20", "note": "trip"},
     )
     assert len(api.calls) == 0                       # not a single HTTP request
     action = result.pending_action
@@ -263,20 +311,23 @@ def test_each_pending_action_gets_its_own_id(tools):
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"quote": "EUR"}, "different from base"),
-        ({"condition": "over"}, "'above' or 'below'"),
-        ({"threshold": "1,5"}, "plain decimal"),
-        ({"threshold": "0"}, "plain decimal"),
-        ({"threshold": "1e3"}, "plain decimal"),
-        ({"note": "x" * 201}, "200 characters"),
-        ({"colour": "red"}, "unknown fields"),
-        ({"quote": ""}, "'quote' is required"),
+        ({"quote": "EUR"}, "different from base"),          # the one rule a schema cannot express
+        ({"condition": "over"}, "condition: 'over' is not one of"),
+        ({"threshold": "1,5"}, "threshold: '1,5' does not match"),
+        ({"threshold": "0"}, "threshold: '0' does not match"),
+        ({"threshold": "1e3"}, "threshold: '1e3' does not match"),
+        ({"threshold": 1.2}, "threshold: 1.2 is not of type 'string'"),
+        ({"note": "x" * 201}, "is too long"),
+        ({"colour": "red"}, "Additional properties are not allowed"),
+        ({"quote": ""}, "quote: '' does not match"),
+        ({"base": "eur"}, "base: 'eur' does not match"),
     ],
 )
 def test_invalid_alerts_are_rejected_before_anything_is_proposed(api, tools, change, message):
     args = {"base": "EUR", "quote": "USD", "condition": "above", "threshold": "1.2", **change}
     result = tools.run("create_alert", args)
     assert result.is_error and result.pending_action is None and message in result.content
+    assert result.error_kind == INVALID_ARGUMENTS
     assert len(api.calls) == 0
 
 
@@ -323,6 +374,7 @@ def test_a_network_failure_keeps_the_action_pending_so_confirm_can_be_retried(ap
     action = pending(tools)
     first = tools.confirm(action)
     assert first.is_error and action.status == "pending" and "confirm again" in first.content
+    assert first.error_kind == UNREACHABLE
     assert tools.confirm(action).status == 201
     keys = {c.request.headers["Idempotency-Key"] for c in route.calls}
     assert keys == {action.id}                      # same key on the retry: can never double-create

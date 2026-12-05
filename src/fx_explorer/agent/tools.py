@@ -11,6 +11,8 @@ Two halves:
    database itself.
 
 Rules (docs/agent-design.md):
+  * every call is checked against its input_schema first (strict: unknown arguments are an
+    error). The analyst and the MCP server use the same check, so a tool behaves the same in both;
   * tools call the API over HTTP, never the database;
   * every tool is one existing endpoint (tests check the schemas against openapi.yaml);
   * create_alert is NEVER executed here: it only creates a PendingAction for the human to
@@ -19,7 +21,9 @@ Rules (docs/agent-design.md):
 
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -27,6 +31,9 @@ from typing import Any
 from urllib.parse import unquote
 
 import httpx
+import jsonschema
+
+logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------ which endpoint each tool uses
 # (method, path as written in openapi.yaml, operationId). tests/agent/test_tool_contract.py
@@ -239,6 +246,36 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 TOOL_NAMES = [t["name"] for t in TOOL_DEFINITIONS]
+
+
+# ------------------------------------------------------------------ input checks (shared with the MCP server)
+
+
+def strict_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """A copy of `schema` that rejects unknown arguments instead of silently ignoring them."""
+    schema = copy.deepcopy(schema)
+    schema["additionalProperties"] = False
+    return schema
+
+
+def make_validator(schema: dict[str, Any]) -> jsonschema.Draft202012Validator:
+    """The validator for one tool: the strict schema, with formats (date, uuid) really checked."""
+    return jsonschema.Draft202012Validator(strict_schema(schema), format_checker=jsonschema.FormatChecker())
+
+
+def invalid_arguments_message(name: str, validator: jsonschema.Draft202012Validator, args: Any) -> str | None:
+    """None if `args` is valid; otherwise one message naming up to 5 problems, that the model can act on."""
+    errors = sorted(validator.iter_errors(args), key=lambda e: [str(p) for p in e.absolute_path])
+    if not errors:
+        return None
+    lines = []
+    for e in errors[:5]:
+        where = ".".join(str(p) for p in e.absolute_path) or "(arguments)"
+        lines.append(f"{where}: {e.message}")
+    return f"Invalid arguments for {name}. " + " ".join(lines) + " Fix the arguments and call it again."
+
+
+VALIDATORS = {t["name"]: make_validator(t["input_schema"]) for t in TOOL_DEFINITIONS}
 # Past this many rows we cut the list: the model would drown in it (and tokens cost money).
 MAX_ROWS_TO_MODEL = 60
 SERIES_SAMPLE_POINTS = 12
@@ -261,6 +298,15 @@ class PendingAction:
     status: str = "pending"  # pending | confirmed | cancelled
 
 
+# Why a call failed, for code to decide on (never parse `content` for that: its wording may change).
+UNKNOWN_TOOL = "unknown_tool"
+INVALID_ARGUMENTS = "invalid_arguments"  # the caller's fault: fixing the arguments helps
+UNREACHABLE = "unreachable"  # no connection to the API (it is probably not running)
+TIMEOUT = "timeout"  # connected, but no answer in time
+API_ERROR = "api_error"  # the API answered with an error status (its Problem detail is in `content`)
+BAD_RESPONSE = "bad_response"  # the API said 200 but its body did not have the expected shape: our bug
+
+
 @dataclass
 class ToolResult:
     """What one tool call produced."""
@@ -269,6 +315,7 @@ class ToolResult:
     source: str | None = None  # the request made, e.g. "GET /v1/pairs/EUR/NGN?window=3y"
     status: int | None = None  # HTTP status (None if no request was sent)
     is_error: bool = False
+    error_kind: str | None = None  # one of the constants above when is_error is True
     pending_action: PendingAction | None = None
     replayed: bool = False  # confirm(): the API said "this key was already used": same alert
 
@@ -303,26 +350,23 @@ class ToolBox:
             "create_alert": self._create_alert,
         }.get(name)
         if handler is None:
-            return _error(f"Error: unknown tool '{name}'. Available tools: {', '.join(TOOL_NAMES)}.")
-        if not isinstance(tool_input, dict):
-            return _error("Error: tool input must be a JSON object.")
-        try:
-            return handler(tool_input)
-        except KeyError as missing:  # a required argument was left out
-            return _error(f"Error: missing required argument {missing}.")
+            return _error(f"Error: unknown tool '{name}'. Available tools: {', '.join(TOOL_NAMES)}.", kind=UNKNOWN_TOOL)
+        # Checked against the schema the model was shown, before anything else. From here on every
+        # required argument is present and well-formed, so the handlers can index `i[...]` safely.
+        problem = invalid_arguments_message(name, VALIDATORS[name], tool_input)
+        if problem:
+            return _error(problem, kind=INVALID_ARGUMENTS)
+        return handler(tool_input)
 
     # -- the five read tools
     def _get_pair_trend(self, i: dict[str, Any]) -> ToolResult:
-        base, quote = _code(i["base"]), _code(i["quote"])
-        return self._get(f"/v1/pairs/{base}/{quote}", {"window": i.get("window")}, _trim_pair)
+        return self._get(f"/v1/pairs/{i['base']}/{i['quote']}", {"window": i.get("window")}, _trim_pair)
 
     def _list_rates(self, i: dict[str, Any]) -> ToolResult:
         quotes = i.get("quotes")
-        if isinstance(quotes, str):  # be forgiving: "USD,GBP" or "USD"
-            quotes = [q for q in quotes.split(",") if q.strip()]
         params = {
-            "base": _code(i.get("base", "EUR")),
-            "quotes": ",".join(_code(q) for q in quotes) if quotes else None,
+            "base": i.get("base", "EUR"),
+            "quotes": ",".join(quotes) if quotes else None,
             "from": i.get("from"),
             "to": i.get("to"),
             "limit": i.get("limit", 30),
@@ -331,7 +375,7 @@ class ToolBox:
 
     def _get_movers(self, i: dict[str, Any]) -> ToolResult:
         params = {
-            "base": _code(i.get("base", "EUR")),
+            "base": i.get("base", "EUR"),
             "limit": i.get("limit"),
             "direction": i.get("direction"),
         }
@@ -342,7 +386,7 @@ class ToolBox:
         params = {
             "q": i.get("q"),
             "type": i.get("type"),
-            "has_rates": None if has_rates is None else str(bool(has_rates)).lower(),
+            "has_rates": None if has_rates is None else ("true" if has_rates else "false"),
         }
         return self._get("/v1/currencies", params, _trim_currencies)
 
@@ -353,7 +397,7 @@ class ToolBox:
     def _create_alert(self, i: dict[str, Any]) -> ToolResult:
         problems = validate_alert_input(i)
         if problems:
-            return _error("Error: invalid alert, nothing was proposed. " + " ".join(problems))
+            return _error("Error: invalid alert, nothing was proposed. " + " ".join(problems), kind=INVALID_ARGUMENTS)
         action = PendingAction(tool="create_alert", input=normalize_alert_input(i))
         a = action.input
         text = (
@@ -382,6 +426,7 @@ class ToolBox:
                 f"Error: could not reach the API ({type(exc).__name__}). Nothing was created; "
                 "you can confirm again.",
                 source=source,
+                kind=UNREACHABLE,
             )
         if response.status_code == 201:
             action.status = "confirmed"
@@ -394,7 +439,8 @@ class ToolBox:
                 replayed=replayed,
             )
         return ToolResult(
-            content=_problem_text(response), source=source, status=response.status_code, is_error=True
+            content=_problem_text(response), source=source, status=response.status_code, is_error=True,
+            error_kind=API_ERROR,
         )
 
     def cancel(self, action: PendingAction) -> None:
@@ -410,11 +456,13 @@ class ToolBox:
             return _error(
                 f"Error: the API did not answer in time ({_describe(path, clean)}).",
                 source=_describe(path, clean),
+                kind=TIMEOUT,
             )
         except httpx.HTTPError as exc:
             return _error(
                 f"Error: could not reach the API ({type(exc).__name__}).",
                 source=_describe(path, clean),
+                kind=UNREACHABLE,
             )
         source = f"GET {unquote(response.request.url.raw_path.decode())}"
         if response.status_code != 200:
@@ -423,12 +471,25 @@ class ToolBox:
                 source=source,
                 status=response.status_code,
                 is_error=True,
+                error_kind=API_ERROR,
             )
-        return ToolResult(
-            content=json.dumps(trim(response.json()), separators=(",", ":")),
-            source=source,
-            status=200,
-        )
+        try:
+            trimmed = trim(response.json())
+        except (ValueError, KeyError, TypeError, IndexError) as exc:
+            # The API's answer is not shaped as this code expects (e.g. a renamed field). That is OUR bug,
+            # not the model's: say so, so it does not start "fixing" arguments that were fine.
+            what = f"missing field {exc.args[0]!r}" if isinstance(exc, KeyError) and exc.args else type(exc).__name__
+            logger.warning("Unexpected response shape from %s: %s", path, what)
+            return ToolResult(
+                content="Error: fx-explorer could not read the API's answer (it did not have the expected "
+                "shape). This is a problem in fx-explorer, not in your arguments: do not change them or "
+                "retry. Tell the user the data could not be read.",
+                source=source,
+                status=200,
+                is_error=True,
+                error_kind=BAD_RESPONSE,
+            )
+        return ToolResult(content=json.dumps(trimmed, separators=(",", ":")), source=source, status=200)
 
 
 # ------------------------------------------------------------------ alert input checks
@@ -476,17 +537,13 @@ def normalize_alert_input(i: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------------ helpers
 
 
-def _code(value: Any) -> str:
-    return str(value).strip().upper()
-
-
 def _describe(path: str, params: dict[str, Any]) -> str:
     query = "&".join(f"{k}={v}" for k, v in params.items())
     return f"GET {path}" + (f"?{query}" if query else "")
 
 
-def _error(text: str, source: str | None = None) -> ToolResult:
-    return ToolResult(content=text, source=source, is_error=True)
+def _error(text: str, source: str | None = None, kind: str | None = None) -> ToolResult:
+    return ToolResult(content=text, source=source, is_error=True, error_kind=kind)
 
 
 def _problem_text(response: httpx.Response) -> str:

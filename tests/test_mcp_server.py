@@ -10,6 +10,7 @@ import httpx
 import pytest
 from mcp import Client, StdioServerParameters, types
 
+from fx_explorer.agent import tools as tools_module
 from fx_explorer.agent.tools import TOOL_DEFINITIONS, ToolBox
 from fx_explorer.mcp_server import (
     MAX_PENDING, PENDING_TTL_SECONDS, PendingStore, build_server, build_tools,
@@ -199,6 +200,80 @@ def test_an_unreachable_api_says_how_to_start_it():
 
     result = anyio.run(main)
     assert result.is_error is True and "could not reach the API" in text(result) and "uv run uvicorn" in text(result)
+
+
+def test_an_api_error_that_mentions_reachability_gets_no_start_hint():
+    # The hint used to depend on the words "could not reach the API" in the text. Now it depends on
+    # error_kind, so an API error whose detail happens to contain those words is left alone...
+    def answering(request):
+        body = {"type": "/problems/x", "title": "t", "status": 502, "detail": "Upstream: could not reach the API of the ECB."}
+        return httpx.Response(502, json=body, headers={"content-type": "application/problem+json"})
+
+    toolbox = ToolBox("http://api.test", client=httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(answering)))
+
+    async def main():
+        async with Client(build_server(toolbox)) as client:
+            return await client.call_tool("get_movers", {})
+
+    result = anyio.run(main)
+    assert result.is_error is True and "Error 502" in text(result) and "uv run uvicorn" not in text(result)
+
+
+def test_the_start_hint_follows_the_error_kind_not_the_wording(monkeypatch):
+    # ...and an unreachable API still gets the hint even if the ToolBox words its message differently.
+    def down(request):
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(tools_module, "_error", lambda text, source=None, kind=None: tools_module.ToolResult(
+        content="Error: no connection.", source=source, is_error=True, error_kind=kind))
+    toolbox = ToolBox("http://api.test", client=httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(down)))
+
+    async def main():
+        async with Client(build_server(toolbox)) as client:
+            return await client.call_tool("get_movers", {})
+
+    result = anyio.run(main)
+    assert "no connection" in text(result) and "uv run uvicorn" in text(result)
+
+
+def test_an_unexpected_api_answer_is_reported_as_our_problem():
+    def odd(request):
+        return httpx.Response(200, json={"base": "EUR", "rows": []})  # "data" renamed
+
+    toolbox = ToolBox("http://api.test", client=httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(odd)))
+
+    async def main():
+        async with Client(build_server(toolbox)) as client:
+            return await client.call_tool("get_movers", {})
+
+    result = anyio.run(main)
+    assert result.is_error is True and "not in your arguments" in text(result) and "Fix the arguments" not in text(result)
+
+
+# The same bad input must get the same answer from the analyst's ToolBox and from MCP (issue: the
+# ToolBox used to quietly fix "eur" and "USD,GBP", so the analyst and MCP behaved differently).
+PARITY_CASES = [
+    ("get_pair_trend", {"base": "eur", "quote": "NGN"}),
+    ("get_pair_trend", {"base": "EUR"}),
+    ("list_rates", {"quotes": "USD,GBP"}),
+    ("list_rates", {"limit": "5"}),
+    ("list_rates", {"from": "yesterday", "limit": 9999}),
+    ("get_movers", {"colour": "red"}),
+    ("list_currencies", {"has_rates": "yes"}),
+    ("create_alert", {**CREATE, "threshold": 1.2}),
+    ("create_alert", {**CREATE, "base": "usd"}),
+]
+
+
+@pytest.mark.parametrize(("tool", "args"), PARITY_CASES)
+def test_the_analyst_and_mcp_refuse_bad_input_with_the_same_message(tool, args):
+    api = FakeApi()
+    toolbox = ToolBox("http://api.test", client=httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(api)))
+    analyst = toolbox.run(tool, args)
+    over_mcp = call(tool, args, api)
+    assert analyst.is_error and over_mcp.is_error is True
+    assert analyst.content == text(over_mcp)
+    assert api.requests == []
 
 
 @pytest.mark.parametrize(
