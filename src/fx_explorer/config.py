@@ -49,6 +49,10 @@ class Settings(BaseSettings):
     # For schemathesis and demos. Never set it in production.
     agent_fake: bool = False
     agent_api_base_url: str = "http://localhost:8000"  # the agent calls OUR API here
+    # MCP server: confirm_alert asks the HUMAN (through the client) before it creates an alert, so the
+    # calling model cannot confirm by itself. 0 = skip the question and rely on the client's approval
+    # prompt (only for clients that cannot show the question).
+    mcp_require_human_confirmation: bool = True
 
     @field_validator("default_quotes", mode="before")
     @classmethod

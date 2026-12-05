@@ -448,7 +448,7 @@ uv run python evals/run.py --suite steward --label baseline
 
 ## MCP server (use fx-explorer from other agents)
 
-An [MCP](https://modelcontextprotocol.io) server lets other agents (Claude Code, Claude Desktop, ChatGPT and others) use this app's data. It exposes the **analyst's tools** (the same ones, checked against `openapi.yaml`): `get_pair_trend`, `list_rates`, `get_movers`, `list_currencies`, `list_alerts`, plus a two-step alert flow: `create_alert` only **proposes**, and `confirm_alert(action_id)` creates it (with the action id as the `Idempotency-Key`). Design and the honest caveat: [ADR 0011](docs/decisions/0011-mcp-server.md). Code: [`src/fx_explorer/mcp_server.py`](src/fx_explorer/mcp_server.py).
+An [MCP](https://modelcontextprotocol.io) server lets other agents (Claude Code, Claude Desktop, ChatGPT and others) use this app's data. It exposes the **analyst's tools** (the same ones, checked against `openapi.yaml`): `get_pair_trend`, `list_rates`, `get_movers`, `list_currencies`, `list_alerts`, plus a two-step alert flow: `create_alert` only **proposes**, and `confirm_alert(action_id)` creates it (with the action id as the `Idempotency-Key`). Design: [ADR 0011](docs/decisions/0011-mcp-server.md). Code: [`src/fx_explorer/mcp_server.py`](src/fx_explorer/mcp_server.py).
 
 **Connect it to Claude Code** (the API must be running, because the tools call it: `uv run uvicorn fx_explorer.api.app:app`):
 
@@ -470,7 +470,7 @@ claude mcp list          # should show fx-explorer as connected  (inside Claude 
 2. *"Which of the currencies fx-explorer stores moved most against the euro over the last year?"* (it must list the currencies, then check each one's trend)
 3. *"Alert me if EUR to USD goes above 1.20."* (it should **propose** and ask you; only after you say yes does it call `confirm_alert`)
 
-**Safety:** keep `confirm_alert` on "ask" in your client's tool permissions (Claude Code's default for non-read-only tools). Over MCP the calling model *could* confirm by itself, so the client's approval prompt is the human gate. The data steward's tools are not exposed.
+**Safety:** `confirm_alert` asks **you** a yes/no question before it creates an alert (MCP elicitation). The calling model cannot answer it, a "no" is final, and a client that cannot show the question gets a refusal, so nothing is created without your own answer. If your client cannot show questions, `MCP_REQUIRE_HUMAN_CONFIRMATION=0` turns the question off (then its tool-approval prompt is the only guard, so keep `confirm_alert` on "ask"). The data steward's tools are not exposed. Details: [ADR 0011](docs/decisions/0011-mcp-server.md).
 
 Check it without an agent: `uv run pytest tests/test_mcp_server.py` (in-memory and over real stdio).
 

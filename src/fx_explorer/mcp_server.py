@@ -13,8 +13,11 @@ Two things are specific to MCP:
     very schema we advertise. A bad argument becomes a clear tool error the calling model can fix.
   * Two-step alerts. `create_alert` only PROPOSES (it returns an action id). `confirm_alert(action_id)`
     creates the alert, using the action id as the Idempotency-Key. Unlike the in-app analyst (where a
-    human clicks a button outside the model), here the calling model could call both in a row, so the
-    second step must be guarded by the CLIENT's tool-approval prompt: see the ADR.
+    human clicks a button outside the model), the calling model could call both in a row. So before
+    creating anything, confirm_alert asks the HUMAN directly with an MCP "elicitation" (a question the
+    client shows to the user; the model never sees or answers it). Only "accept" creates the alert.
+    A client that cannot show the question gets a refusal (MCP_REQUIRE_HUMAN_CONFIRMATION=0 turns the
+    question off, leaving the client's tool-approval prompt as the only guard). See the ADR.
 
 stdout is the protocol channel: this module never prints to it (logs go to stderr)."""
 
@@ -33,6 +36,7 @@ import jsonschema
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
+from mcp_types.version import is_version_at_least
 
 from fx_explorer.agent.tools import TOOL_DEFINITIONS, PendingAction, ToolBox, ToolResult
 from fx_explorer.config import get_settings
@@ -49,7 +53,8 @@ Use the tools to look things up; never guess a rate. Cite the request line shown
 - A rate on a specific date: list_rates with from = to = that date.
 - Which currencies are stored: list_currencies (has_rates=true).
 - No cross rates (e.g. USD to GBP), no predictions, no advice: past trends don't predict future rates.
-- Creating an alert is TWO steps: create_alert only proposes; ask the user, and call confirm_alert only after they clearly say yes."""
+- Creating an alert is TWO steps: create_alert only proposes; ask the user, and call confirm_alert only after they clearly say yes.
+  confirm_alert then shows the user its own yes/no question: the user's answer there is final. If they decline, do not try again."""
 
 # The analyst's tool descriptions talk about "the app" confirming. For other agents the second step is
 # a tool, so the create_alert text is replaced; everything else is reused as it is.
@@ -63,7 +68,9 @@ CREATE_ALERT_DESCRIPTION = (
 CONFIRM_ALERT_DESCRIPTION = (
     "STEP 2 OF 2, A WRITE: creates the alert proposed by create_alert. Call it ONLY after the user has "
     "explicitly confirmed the exact alert in this conversation; never on your own. Safe to repeat: the "
-    "same action_id always gives the same alert, never a second one. Returns the created alert."
+    "same action_id always gives the same alert, never a second one. The user is then asked directly (a yes/no "
+    "question shown by their app, which you cannot answer); if they decline, no alert is created and you must "
+    "not try again. Returns the created alert."
 )
 CONFIRM_ALERT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -119,6 +126,9 @@ class PendingStore:
         found = self._items.get(action_id)
         return None if found is None else (found[1], found[2])
 
+    def discard(self, action_id: str) -> None:
+        self._items.pop(action_id, None)
+
     def remember_result(self, action_id: str, text: str) -> None:
         created, action, _ = self._items[action_id]
         self._items[action_id] = (created, action, text)
@@ -137,6 +147,17 @@ def _reply(text: str, is_error: bool = False) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=text)], is_error=is_error)
 
 
+def _summary(action: PendingAction) -> str:
+    a = action.input
+    return f"{a['base']}/{a['quote']} {a['condition']} {a['threshold']}" + (f' (note: "{a["note"]}")' if a.get("note") else "")
+
+
+# The question shown to the human: no fields, just Accept / Decline.
+CONFIRM_FORM: Any = {"type": "object", "properties": {}}
+ELICITATION = types.ClientCapabilities(elicitation=types.ElicitationCapability())
+MODERN_PROTOCOL = "2026-07-28"  # from this version a server cannot ask mid-call; it returns "input required" and the client retries
+
+
 def _validation_message(name: str, errors: list[jsonschema.ValidationError]) -> str:
     lines = []
     for e in errors[:5]:
@@ -148,9 +169,10 @@ def _validation_message(name: str, errors: list[jsonschema.ValidationError]) -> 
 class FxMcpServer:
     """The server's brain: it knows the tools, validates input, runs tools, and holds pending alerts."""
 
-    def __init__(self, toolbox: ToolBox, pending: PendingStore | None = None) -> None:
+    def __init__(self, toolbox: ToolBox, pending: PendingStore | None = None, require_human: bool = True) -> None:
         self._toolbox = toolbox
         self._pending = pending or PendingStore()
+        self._require_human = require_human
         self._tools = {t.name: t for t in build_tools()}
         self._validators = {n: jsonschema.Draft202012Validator(t.input_schema, format_checker=jsonschema.FormatChecker())
                             for n, t in self._tools.items()}
@@ -159,15 +181,64 @@ class FxMcpServer:
     async def list_tools(self, ctx: Any, params: Any) -> types.ListToolsResult:
         return types.ListToolsResult(tools=list(self._tools.values()))
 
-    async def call_tool(self, ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult:
+    async def call_tool(self, ctx: Any, params: types.CallToolRequestParams) -> types.CallToolResult | types.InputRequiredResult:
         name, args = params.name, params.arguments or {}
         if name not in self._tools:
             return _reply(f"Unknown tool '{name}'. Available tools: {', '.join(self._tools)}.", is_error=True)
         errors = sorted(self._validators[name].iter_errors(args), key=lambda e: list(e.absolute_path))
         if errors:  # nothing is sent to the API for a bad call
             return _reply(_validation_message(name, errors), is_error=True)
+        if name == "confirm_alert":
+            refusal = await self._ask_the_human(ctx, params, args["action_id"])
+            if refusal is not None:  # unknown id, no answer, or the user said no: nothing is created
+                return refusal
         # The tools are synchronous (they use httpx), so run them in a worker thread: the server stays responsive.
         return await anyio.to_thread.run_sync(self._run, name, args)
+
+    # -- the human gate for confirm_alert
+    async def _ask_the_human(
+        self, ctx: Any, params: types.CallToolRequestParams, action_id: str,
+    ) -> types.CallToolResult | types.InputRequiredResult | None:
+        """None = go ahead and create the alert. Anything else is the reply to send instead.
+        Fails closed: if the question cannot be asked or answered, the alert is not created.
+
+        Two ways to ask, depending on the protocol version the client speaks:
+          * older: send the question to the client and wait for the answer, inside this call;
+          * 2026-07-28 and newer: reply "input required" with the question; the client shows it and
+            calls confirm_alert again with the answer attached."""
+        found = self._pending.get(action_id)
+        if found is None or found[1] is not None:
+            return None  # unknown (the normal path explains it) or already created (no second question)
+        if not self._require_human:
+            return None
+        session = ctx.session
+        if not session.check_client_capability(ELICITATION):
+            return _reply(
+                "This client cannot show fx-explorer's yes/no question, so the alert was NOT created (no alert is "
+                "ever created without the user's own answer). Tell the user. They can create the alert in the web "
+                "app (Alerts page), or set MCP_REQUIRE_HUMAN_CONFIRMATION=0 for the server if they accept that "
+                "their client's tool-approval prompt is then the only guard.", True)
+        action = found[0]
+        question = f"fx-explorer wants to create this rate alert: {_summary(action)}. Create it?"
+        if is_version_at_least(ctx.protocol_version, MODERN_PROTOCOL):
+            key = f"confirm_alert:{action_id}"  # an answer counts only for this very alert
+            answer = (params.input_responses or {}).get(key)
+            if not isinstance(answer, types.ElicitResult):
+                return types.InputRequiredResult(input_requests={key: types.ElicitRequest(
+                    params=types.ElicitRequestFormParams(message=question, requested_schema=CONFIRM_FORM))})
+        else:
+            try:
+                answer = await session.elicit_form(question, CONFIRM_FORM)
+            except Exception:  # the client failed or went away: treat as "no"
+                logger.warning("the confirmation question failed", exc_info=True)
+                return _reply("The user could not be asked, so the alert was NOT created. Tell the user; "
+                              "you may propose it again later if they ask.", True)
+        if answer.action == "accept":
+            return None
+        self._pending.discard(action_id)  # a "no" is final: the same proposal cannot be confirmed later
+        what = "declined" if answer.action == "decline" else "dismissed the question for"
+        return _reply(f"The user {what} this alert. It was NOT created. Do not propose it again unless the "
+                      "user asks you to.", True)
 
     # -- running a tool
     def _run(self, name: str, args: dict[str, Any]) -> types.CallToolResult:
@@ -192,14 +263,12 @@ class FxMcpServer:
         action = result.pending_action
         if not self._pending.add(action):
             return _reply(f"Too many proposals are waiting ({MAX_PENDING}). Confirm the ones the user wants, or wait for them to expire.", True)
-        a = action.input
-        summary = f"{a['base']}/{a['quote']} {a['condition']} {a['threshold']}" + (f' (note: "{a["note"]}")' if a.get("note") else "")
         return _reply(json.dumps({
             "status": "proposed_not_created",
             "action_id": action.id,
-            "summary": summary,
-            "next_step": "Show this summary to the user. Only if they clearly say yes, call confirm_alert with this action_id. "
-                         "No alert exists yet. The proposal expires in 30 minutes.",
+            "summary": _summary(action),
+            "next_step": "Show this summary to the user. Only if they clearly say yes, call confirm_alert with this action_id "
+                         "(the user will then be asked directly as well). No alert exists yet. The proposal expires in 30 minutes.",
         }))
 
     def _confirm_alert(self, action_id: str) -> types.CallToolResult:
@@ -218,8 +287,8 @@ class FxMcpServer:
         return _reply(text)
 
 
-def build_server(toolbox: ToolBox, pending: PendingStore | None = None) -> Server:
-    brain = FxMcpServer(toolbox, pending)
+def build_server(toolbox: ToolBox, pending: PendingStore | None = None, require_human_confirmation: bool = True) -> Server:
+    brain = FxMcpServer(toolbox, pending, require_human_confirmation)
     return Server(
         "fx-explorer",
         version="1.0.0",
@@ -233,8 +302,9 @@ def build_server(toolbox: ToolBox, pending: PendingStore | None = None) -> Serve
 async def serve() -> None:
     settings = get_settings()
     toolbox = ToolBox(settings.agent_api_base_url, settings.http_timeout_seconds)
-    server = build_server(toolbox)
-    logger.info("fx-explorer MCP server ready (API at %s)", settings.agent_api_base_url)
+    server = build_server(toolbox, require_human_confirmation=settings.mcp_require_human_confirmation)
+    logger.info("fx-explorer MCP server ready (API at %s, asks the user before creating alerts: %s)",
+                settings.agent_api_base_url, settings.mcp_require_human_confirmation)
     try:
         async with stdio_server() as (read_stream, write_stream):
             await server.run(read_stream, write_stream, server.create_initialization_options())

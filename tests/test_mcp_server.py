@@ -8,7 +8,7 @@ import uuid
 import anyio
 import httpx
 import pytest
-from mcp import Client, StdioServerParameters
+from mcp import Client, StdioServerParameters, types
 
 from fx_explorer.agent.tools import TOOL_DEFINITIONS, ToolBox
 from fx_explorer.mcp_server import (
@@ -61,24 +61,45 @@ class FakeApi:
                               headers={"content-type": "application/problem+json"})
 
 
-def session(fn, api=None, pending=None):
-    """Run `fn(client, api)` against a fresh in-memory server."""
+class Human:
+    """Stands in for the person at the client: records each question and answers it ("accept" by default)."""
+
+    def __init__(self, action="accept", fail=False):
+        self.action, self.fail, self.questions = action, fail, []
+
+    async def __call__(self, context, params):
+        self.questions.append(params.message)
+        if self.fail:
+            raise RuntimeError("the client broke")
+        return types.ElicitResult(action=self.action, content={} if self.action == "accept" else None)
+
+
+NO_CLIENT_QUESTIONS = object()  # a client that cannot show questions (no elicitation capability)
+
+
+MODE = ["auto"]  # "auto" = the newest protocol (question returned as "input required"); "legacy" = question sent mid-call
+
+
+def session(fn, api=None, pending=None, human=None, require_human=True):
+    """Run `fn(client, api)` against a fresh in-memory server. `human` answers the confirm question."""
     api = api or FakeApi()
+    human = human if human is not None else Human()
     toolbox = ToolBox("http://api.test", client=httpx.Client(base_url="http://api.test", transport=httpx.MockTransport(api)))
-    server = build_server(toolbox, pending)
+    server = build_server(toolbox, pending, require_human)
+    callback = None if human is NO_CLIENT_QUESTIONS else human
 
     async def main():
-        async with Client(server) as client:
+        async with Client(server, elicitation_callback=callback, mode=MODE[0]) as client:
             return await fn(client, api)
 
     return anyio.run(main)
 
 
-def call(name, args, api=None, pending=None):
+def call(name, args, api=None, pending=None, human=None, require_human=True):
     async def fn(client, api):
         return await client.call_tool(name, args)
 
-    return session(fn, api, pending)
+    return session(fn, api, pending, human, require_human)
 
 
 def text(result) -> str:
@@ -272,6 +293,92 @@ def test_a_failed_confirm_leaves_the_proposal_pending_so_it_can_be_retried():
     assert len(keys) == 1                                                # the same key on the retry
 
 
+@pytest.fixture(params=["auto", "legacy"])
+def mode(request):
+    """Run a test once per way the client can talk: the newest protocol, and the older handshake."""
+    MODE[0] = request.param
+    yield request.param
+    MODE[0] = "auto"
+
+
+def propose_then_confirm(human, require_human=True):
+    async def fn(client, api):
+        proposal = json.loads(text(await client.call_tool("create_alert", {**CREATE, "note": "trip"})))
+        confirmed = await client.call_tool("confirm_alert", {"action_id": proposal["action_id"]})
+        again = await client.call_tool("confirm_alert", {"action_id": proposal["action_id"]})
+        return confirmed, again, api
+
+    return session(fn, human=human, require_human=require_human)
+
+
+def posts(api):
+    return [r for r in api.requests if r.method == "POST"]
+
+
+def test_the_human_is_asked_about_the_exact_alert_before_it_is_created(mode):
+    human = Human("accept")
+    confirmed, _, api = propose_then_confirm(human)
+    assert confirmed.is_error is False and len(posts(api)) == 1
+    assert human.questions == ['fx-explorer wants to create this rate alert: EUR/USD above 1.20 (note: "trip"). Create it?']
+
+
+def test_a_human_who_declines_creates_nothing_and_the_proposal_is_dead(mode):
+    human = Human("decline")
+    confirmed, again, api = propose_then_confirm(human)
+    assert confirmed.is_error is True and "declined" in text(confirmed) and "NOT created" in text(confirmed)
+    assert "Do not propose it again" in text(confirmed)
+    assert posts(api) == []
+    assert again.is_error is True and "No pending alert" in text(again)   # a "no" is final
+    assert len(human.questions) == 1                                       # and the model cannot re-ask
+
+
+def test_a_human_who_dismisses_the_question_creates_nothing(mode):
+    confirmed, _, api = propose_then_confirm(Human("cancel"))
+    assert confirmed.is_error is True and "NOT created" in text(confirmed) and posts(api) == []
+
+
+def test_if_the_question_fails_nothing_is_created(mode):
+    """Older protocol: the server sees the failure and refuses. Newest protocol: the client's own retry loop
+    crashes before the second call, so the server never receives an answer. Either way, no alert."""
+    api = FakeApi()
+
+    async def fn(client, api):
+        action_id = json.loads(text(await client.call_tool("create_alert", CREATE)))["action_id"]
+        try:
+            return await client.call_tool("confirm_alert", {"action_id": action_id})
+        except BaseException:  # noqa: BLE001  the client's driver failed (newest protocol)
+            return None
+
+    confirmed = session(fn, api, human=Human(fail=True))
+    if confirmed is not None:
+        assert confirmed.is_error is True and "NOT created" in text(confirmed)
+    assert posts(api) == []
+
+
+def test_a_client_that_cannot_ask_gets_a_refusal_not_a_silent_create(mode):
+    confirmed, _, api = propose_then_confirm(NO_CLIENT_QUESTIONS)
+    assert confirmed.is_error is True and "cannot show" in text(confirmed) and "NOT created" in text(confirmed)
+    assert "MCP_REQUIRE_HUMAN_CONFIRMATION=0" in text(confirmed)
+    assert posts(api) == []
+
+
+def test_the_question_can_be_switched_off_for_clients_that_cannot_show_it(mode):
+    confirmed, _, api = propose_then_confirm(NO_CLIENT_QUESTIONS, require_human=False)
+    assert confirmed.is_error is False and len(posts(api)) == 1
+
+
+def test_confirming_again_after_creation_does_not_ask_a_second_time(mode):
+    human = Human("accept")
+    _, again, api = propose_then_confirm(human)
+    assert "already created" in text(again) and len(posts(api)) == 1 and len(human.questions) == 1
+
+
+def test_an_unknown_action_id_does_not_bother_the_human(mode):
+    human = Human("accept")
+    result = call("confirm_alert", {"action_id": str(uuid.uuid4())}, human=human)
+    assert result.is_error is True and "No pending alert" in text(result) and human.questions == []
+
+
 def test_an_invalid_proposal_is_refused_before_anything_is_stored():
     result = call("create_alert", {**CREATE, "quote": "EUR"})
     assert result.is_error is True and "different from base" in text(result)
@@ -324,3 +431,20 @@ def test_the_real_server_speaks_mcp_over_stdio_and_keeps_stdout_clean():
     names, unknown = anyio.run(main)
     assert "get_pair_trend" in names and "confirm_alert" in names and len(names) == 7
     assert unknown.is_error is True and "No pending alert" in text(unknown)
+
+
+@pytest.mark.parametrize("client_mode", ["auto", "legacy"])
+def test_over_real_stdio_the_question_reaches_the_human_and_a_no_stops_everything(client_mode):
+    """The question must survive the real pipe, in both protocol styles. The human says NO, so nothing is
+    sent to any API (this test never creates an alert, even if a real API is running)."""
+    params = StdioServerParameters(command=sys.executable, args=["-m", "fx_explorer.mcp_server"])
+    human = Human("decline")
+
+    async def main():
+        async with Client(params, elicitation_callback=human, mode=client_mode) as client:
+            proposal = json.loads(text(await client.call_tool("create_alert", CREATE)))
+            return await client.call_tool("confirm_alert", {"action_id": proposal["action_id"]})
+
+    result = anyio.run(main)
+    assert result.is_error is True and "declined" in text(result) and "NOT created" in text(result)
+    assert human.questions == ["fx-explorer wants to create this rate alert: EUR/USD above 1.20. Create it?"]
